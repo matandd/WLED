@@ -1,0 +1,113 @@
+# ble_json: WLED JSON API over Bluetooth LE
+
+A self-contained WLED usermod (NimBLE-Arduino 2.5.2) that accepts the same JSON body as `POST /json/state`
+over BLE and notifies the state back. Written from scratch for the butterfly pendant (WLED 16.0.1, ESP32-C3).
+No WLED core files are changed. It follows the approach blazoncek suggested in wled/WLED#4774: call WLED's own JSON
+functions (`deserializeState`, `serializeState`, `serializeInfo`) directly.
+
+## Build
+
+```ini
+[env:butterfly_c3_blejson]
+extends = env:butterfly_c3
+custom_usermods =
+  audioreactive dualboot wowautoswitch
+  ble_json = symlink:///workspace/pendant-wled/ble-plan/usermods/ble_json
+build_flags = ${env:butterfly_c3.build_flags} -fno-common -D CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+```
+
+Optional defines: `BLEJSON_MAX_RX` (default 8192), `BLEJSON_MAX_TX` (16384), `BLEJSON_DEFAULT_ENABLED` (true).
+
+## GATT
+
+| Attribute | UUID | Properties |
+|---|---|---|
+| Service "WLED BLE JSON" | `6f0e0001-a3c4-4b8e-9d3e-1d7a5e0c2b10` | primary, in the advertisement |
+| RX (requests) | `6f0e0002-a3c4-4b8e-9d3e-1d7a5e0c2b10` | write, write without response (max 512 B per write) |
+| TX (responses + state pushes) | `6f0e0003-a3c4-4b8e-9d3e-1d7a5e0c2b10` | notify |
+| INFO (device summary) | `6f0e0004-a3c4-4b8e-9d3e-1d7a5e0c2b10` | read, unframed JSON < 512 B |
+
+Advertising: flags + the 128-bit service UUID in the advertisement, complete local name in the scan response.
+The name is the usermod's `name` setting, or WLED's server description (`Butterfly-WLED`) when that's empty,
+and it changes live. Interval 200–300 ms. Peripheral only, one connection, advertising restarts on disconnect. No pairing.
+
+INFO example: `{"pv":1,"name":"Butterfly-WLED","ver":"16.0.1","leds":128,"mac":"a1b2c3d4e5f6","maxrx":8192,"maxtx":16384}`
+
+## Framing (both directions)
+
+A message is a UTF-8 JSON object. It's sent as one or more chunks, each one ATT write or notification:
+
+```
+byte 0        : flags | seq   0x80 = START, 0x40 = END, low 6 bits = sequence (0 on START, +1 per chunk, wraps at 64)
+bytes 1..2    : START chunk only: total JSON length, uint16 little-endian
+rest          : JSON bytes
+```
+
+- Chunk size = ATT MTU - 3 (max 512). The device asks for MTU 517; iOS usually settles at 185, and 23 works too.
+- A one-chunk message has header `0xC0` followed by the length.
+- The receiver checks the declared length up front (oversize is rejected on the first chunk) and on END.
+  The sequence number catches chunks lost with write-without-response.
+- A new START aborts an unfinished message. A message with no chunk for 3 s is dropped (error 43).
+- Send one request at a time and wait for its reply. A second complete request while one is still pending gets error 2.
+
+## Requests
+
+The body is exactly what `POST /json/state` takes (`POST /json` is the same handler in WLED). Two optional
+BLE-only keys are stripped before WLED sees the body:
+
+- `"rid"`: string or int, echoed in the reply so the client can match it.
+- `"rq"`: what to send back. One of `state`, `info`, `si` (state+info), `eff` (effect names), `pal` (palette names).
+
+| Request | Reply |
+|---|---|
+| `{"on":true,"bri":128,"rid":1}` | `{"success":true,"rid":"1"}`, then a state push |
+| `{"ps":1}` | `{"success":true}`, then a push once the preset applies |
+| `{"bri":90,"v":true}` | `{"state":{...}}` (same as HTTP `v`) |
+| `{"rq":"si"}` | `{"state":{...},"info":{...}}` |
+| `{"rq":"eff","rid":"e"}` | `{"effects":[...],"rid":"e"}` |
+| `{"ble":{"on":false}}` | turns BLE off at runtime (not saved). `"on":"t"` toggles |
+
+State pushes `{"state":{...}}` (no `rid`) go out on TX whenever WLED's state changes from any source: BLE, web UI,
+button, presets, playlists. Bursts are merged: sent 60 ms after the last change, or at most 250 ms after the first.
+A push also goes out right after the client subscribes.
+
+Errors: `{"error":<code>[,"rid":"..."]}`
+
+| Code | Meaning |
+|---|---|
+| 2 | busy: previous request not processed yet |
+| 4 | unknown `rq` |
+| 9 | body is not a JSON object |
+| 40 | declared length > 8192 |
+| 41 | sequence error (lost/out-of-order chunk, or continuation without START) |
+| 42 | byte count ≠ declared length |
+| 43 | message not finished within 3 s |
+| 44 | reply would exceed 16 KB |
+
+## Not exposed
+
+Not exposed on purpose: `/json/cfg`, Wi-Fi credentials and other settings, presets.json file access, OTA, reboot.
+
+## Config (cfg.json → usermod settings page)
+
+`"BLE JSON": {"enabled": true, "name": ""}`
+
+## Threading
+
+NimBLE callbacks (host task) only reassemble chunks into a buffer and hand complete messages to `loop()` through a
+mutex. `loop()` takes WLED's JSON buffer lock (`requestJSONBufferLock`, the same lock the HTTP and WebSocket handlers
+use), parses into `pDoc`, and calls `deserializeState()`. That call already invokes `stateUpdated()` when something
+changed (which notifies WebSocket clients and usermods), so the usermod doesn't call it a second time.
+`onStateChange()` may run on the async web task, so it only sets an atomic flag. Notifications go out from `loop()`,
+4 chunks per pass, and a chunk that fails for lack of buffers is retried on the next pass.
+
+## Wi-Fi coexistence
+
+ESP-IDF needs Wi-Fi modem sleep while Bluetooth runs. When BLE is enabled, the usermod clears WLED's
+"Disable WiFi sleep" flag at runtime (in `readFromConfig`, before Wi-Fi starts, and again in `loop()`). The saved
+setting isn't changed.
+
+## Free heap
+
+At start the usermod prints `[ble_json] started as '<name>', heap A -> B (BLE uses N B)` to USB serial. It also
+shows "BLE JSON" and "BLE heap use" in `/json/info` → `u` (the Info page).

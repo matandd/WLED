@@ -1,0 +1,5 @@
+{
+  "name": "ble_json",
+  "build": { "libArchive": false },
+  "dependencies": { "h2zero/NimBLE-Arduino": "2.5.2" }
+}
