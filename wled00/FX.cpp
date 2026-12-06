@@ -1361,6 +1361,90 @@ void mode_rain() {
 static const char _data_FX_MODE_RAIN[] PROGMEM = "Rain@!,Spawning rate;!,!;!;12;ix=128,pal=0";
 
 /*
+ * Rain that starts light and builds to maximum spawn rate over a ramp (default 60 s).
+ * Speed = fall speed (same as Rain). Intensity = ramp time, 10-120 s (default 60 s).
+ * Custom1 = start density (default a light drizzle). Loop (check1) restarts from light
+ * after reaching max; default is to hold at max heaviness.
+ * The ramp clock resets when the effect is first applied (SEGENV.call == 0) and when a
+ * different non-zero preset is applied, so each playlist entry starts light.
+ */
+typedef struct RainBuild {
+  uint32_t startMs;
+  uint8_t  lastPreset;
+} rain_build_t;
+
+// Drop probability of stock Rain, in 256ths, for a spawning-rate slider value.
+// Matches hw_random8(129 - (ix >> 1)) == 0: ix 0 -> 2/256, ix 32 -> 3/256, ix 255 -> 128/256.
+static uint16_t rain_build_p(uint8_t ix) {
+  uint8_t upper = 129 - (ix >> 1); // 129 (ix=0) .. 2 (ix>=254)
+  return (uint16_t)(255 / upper) + 1;
+}
+
+void mode_rain_build(void) {
+  if (SEGLEN <= 1) FX_FALLBACK_STATIC;
+  if (!SEGENV.allocateData(sizeof(rain_build_t))) FX_FALLBACK_STATIC;
+  rain_build_t *rb = reinterpret_cast<rain_build_t*>(SEGENV.data);
+
+  const uint32_t now = strip.now;
+  // Intensity 0..255 maps to 10..120 seconds; default ix=116 -> 60 s
+  const uint16_t ramp_s  = 10 + ((uint16_t)SEGMENT.intensity * 110U) / 255U;
+  const uint32_t ramp_ms = (uint32_t)ramp_s * 1000U;
+  const uint8_t  start   = SEGMENT.custom1;
+
+  bool restart = (SEGENV.call == 0);
+  if (!restart && currentPreset != 0 && currentPreset != rb->lastPreset) restart = true;
+  if (restart) {
+    rb->startMs    = now;
+    rb->lastPreset = currentPreset;
+    if (SEGENV.call != 0) {
+      // Same effect, new playlist entry: clear leftover drops so it actually starts light.
+      if (SEGMENT.is2D()) {
+        for (unsigned y = 0; y < SEG_H; y++) {
+          for (unsigned x = 0; x < SEG_W; x++) SEGMENT.setPixelColorXY(x, y, BLACK);
+        }
+      } else {
+        SEGMENT.fill(BLACK);
+      }
+      SEGENV.aux0 = UINT16_MAX;
+      SEGENV.aux1 = UINT16_MAX;
+      SEGENV.step = 0;
+    }
+  } else if (currentPreset != 0) {
+    rb->lastPreset = currentPreset;
+  }
+
+  // Stock Rain's spawn check is hw_random8(129 - (ix>>1)) == 0, which is very
+  // nonlinear in ix (a linear ix ramp stays a drizzle until the last 1-2 s).
+  // Lerp the actual drop probability so heaviness builds across the whole ramp.
+  uint32_t elapsed = now - rb->startMs;
+  uint32_t phase;
+  if (SEGMENT.check1) {
+    phase = ramp_ms ? (elapsed % ramp_ms) : 0;
+  } else if (elapsed >= ramp_ms || ramp_ms == 0) {
+    phase = ramp_ms;
+  } else {
+    phase = elapsed;
+  }
+  uint8_t spawn;
+  if (phase >= ramp_ms) {
+    spawn = 255;
+  } else {
+    uint16_t p0 = rain_build_p(start), p1 = rain_build_p(255); // p1 = 128 (1/2)
+    uint16_t p  = p0 + (uint16_t)(((uint32_t)(p1 - p0) * phase) / ramp_ms);
+    spawn = 255;
+    for (uint16_t ix = start; ix < 255; ix++) {
+      if (rain_build_p((uint8_t)ix) >= p) { spawn = (uint8_t)ix; break; }
+    }
+  }
+
+  const uint8_t saved = SEGMENT.intensity;
+  SEGMENT.intensity = spawn;
+  mode_rain();
+  SEGMENT.intensity = saved;
+}
+static const char _data_FX_MODE_RAIN_BUILD[] PROGMEM = "Rain Build@!,Ramp (10-120s),Start density,,,Loop;!,!;!;12;sx=120,ix=116,c1=32,pal=9";
+
+/*
  * Fire flicker function
  */
 void mode_fire_flicker(void) {
@@ -8012,6 +8096,143 @@ void mode_2Dwavingcell() {
 }
 static const char _data_FX_MODE_2DWAVINGCELL[] PROGMEM = "Waving Cell@!,Blur,Amplitude 1,Amplitude 2,Amplitude 3,,Flow;;!;2;ix=0";
 
+
+//////////////////////////////
+//   2D Flapping Wings      //
+//////////////////////////////
+// Butterfly pendant effect: two wings open and fold toward the body column (centre x).
+// The unfolded wing is a palette gradient (body -> wing edge) with faint veins and two eyespots;
+// folding squeezes it horizontally (inverse-mapped, so texture compresses too) and darkens it (foreshortening).
+// Speed = flap rate, Intensity = fold depth, Custom1 = palette drift, Glide = occasional pauses with wings open,
+// Sound = AudioReactive volume speeds up / deepens the flap (no-op when AudioReactive is off or missing), Edge = bright wing rim.
+typedef struct FlappingWings {
+  float    phase;      // flap cycles, integer = wings fully open
+  float    sound;      // smoothed volume 0..1
+  float    kick;       // decaying beat kick 0..1
+  float    hold;       // 0..1 eased "gliding" amount
+  float    hue;        // palette drift offset
+  uint32_t lastNow;
+  uint32_t nextGlide;
+  uint32_t holdUntil;
+  uint8_t  glide;      // 0 flapping, 1 settling to open, 2 holding open
+} flapping_wings_t;
+
+void mode_2DFlappingWings(void) {
+  if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC; // not a 2D set-up
+  if (!SEGENV.allocateData(sizeof(flapping_wings_t))) FX_FALLBACK_STATIC;
+  flapping_wings_t *w = reinterpret_cast<flapping_wings_t*>(SEGENV.data);
+
+  const int cols = SEG_W;
+  const int rows = SEG_H;
+  const uint32_t now = strip.now;
+
+  if (SEGENV.call == 0) {
+    memset(w, 0, sizeof(flapping_wings_t));
+    w->lastNow   = now;
+    w->nextGlide = now + 3000 + hw_random16(4000);
+  }
+  uint32_t dtms = now - w->lastNow;
+  if (dtms > 100) dtms = 100;
+  w->lastNow = now;
+  const float dt = dtms * 0.001f;
+
+  // ---- sound (optional) ----
+  float soundN = 0.0f;
+  if (SEGMENT.check2) {
+    um_data_t *um_data;
+    if (UsermodManager::getUMData(&um_data, USERMOD_ID_AUDIOREACTIVE)) {
+      float vol = *(float*)um_data->u_data[0];
+      if (*(uint8_t*)um_data->u_data[3]) w->kick = 1.0f; // sample peak
+      soundN = constrain((vol - 8.0f) * (1.0f / 110.0f), 0.0f, 1.0f);
+    }
+  }
+  float sk = (soundN > w->sound ? 12.0f : 2.5f) * dt; // fast attack, slow release
+  w->sound += (soundN - w->sound) * (sk > 1.0f ? 1.0f : sk);
+  w->kick -= dt * 3.0f;
+  if (w->kick < 0.0f) w->kick = 0.0f;
+
+  // ---- flap clock ----
+  float hz = 0.25f + SEGMENT.speed * (2.25f / 255.0f);    // 0.25 .. 2.5 flaps per second
+  hz *= 1.0f + 1.2f * w->sound + 0.8f * w->kick;
+  const float prevPhase = w->phase;
+  if (!SEGMENT.check1) w->glide = 0;
+  if (w->glide != 2) w->phase += hz * dt;
+  if (SEGMENT.check1) {
+    if (w->glide == 0) {
+      if (now > w->nextGlide && w->sound < 0.2f) w->glide = 1;
+    } else if (w->glide == 1) {
+      if (floorf(w->phase) > floorf(prevPhase)) {          // reached "wings open": hold there
+        w->phase = floorf(w->phase);
+        w->glide = 2;
+        w->holdUntil = now + 1200 + hw_random16(2800);
+      }
+    } else if (now > w->holdUntil || w->sound > 0.35f) {   // resume flapping
+      w->glide = 0;
+      w->nextGlide = now + 3500 + hw_random16(6000);
+    }
+  }
+  if (w->phase > 64.0f) w->phase -= 64.0f;
+  float hk = (w->glide == 2 ? 1.0f : 0.0f) - w->hold;
+  w->hold += hk * (dt * 4.0f > 1.0f ? 1.0f : dt * 4.0f);
+
+  w->hue += SEGMENT.custom1 * 0.1f * dt;                    // palette drift, index units per second
+  if (w->hue >= 256.0f) w->hue -= 256.0f;
+  const uint8_t hue8 = (uint8_t)w->hue;
+
+  // ---- fold depth ----
+  float depth = SEGMENT.intensity * (1.0f / 255.0f);
+  depth += (1.0f - depth) * 0.6f * w->sound;                // louder = deeper flaps
+  const float minScale = 1.0f - 0.88f * depth;              // narrowest the wings get (fraction of full width)
+  const float quiver = 0.05f * w->hold * (0.5f + 0.5f * sin_t(now * 0.0035f)); // tiny sway while gliding
+
+  const float cx    = (cols - 1) * 0.5f;                    // body column
+  const float halfW = cols * 0.5f;                          // unfolded wing reach in px
+  const float rs    = rows * (1.0f / 14.0f);                // eyespot size scale
+  const float spotX = halfW * 0.62f;
+  const float spotY1 = rows * 0.30f, spotY2 = rows * 0.72f;
+  const float spotR1 = 2.1f * rs, spotR2 = 1.7f * rs;
+  const float lag = 0.07f * (1.0f - w->hold);               // upper wing leads, lower wing lags slightly
+  const uint32_t white = RGBW32(255, 255, 255, 0);
+
+  for (int y = 0; y < rows; y++) {
+    float py = w->phase - lag * ((y - (rows - 1) * 0.5f) / rows);
+    float o = 0.5f + 0.5f * cos_t(6.2831853f * py);          // 1 open .. 0 folded
+    o = o * o * (3.0f - 2.0f * o);                           // ease: linger open, fold decisively
+    float scale = (minScale + (1.0f - minScale) * o) * (1.0f - quiver);
+    const float wingW = halfW * scale;                       // current wing half-width in px
+    const float shade = 0.42f + 0.58f * scale;               // foreshortening
+    const float dy1 = (y - spotY1), dy2 = (y - spotY2);
+    for (int x = 0; x < cols; x++) {
+      float dd  = fabsf(x - cx);
+      float cov = wingW - dd + 0.5f;                         // 1px anti-aliased edge
+      if (cov <= 0.0f) { SEGMENT.setPixelColorXY(x, y, 0); continue; }
+      if (cov > 1.0f) cov = 1.0f;
+      float u = dd / wingW; if (u > 1.0f) u = 1.0f;          // unfolded position 0 (body) .. 1 (edge)
+      uint8_t u8 = (uint8_t)(u * 255.0f);
+      uint8_t idx = hue8 + (uint8_t)(u8 * 15 / 16) + y * 3;
+      float bri = shade * cov * (0.76f + 0.24f * (sin8_t(u8 * 3 + y * 14) * (1.0f / 255.0f))); // veins
+      uint32_t c = SEGMENT.color_from_palette(idx, false, true, 0, 255);
+      // eyespots (in unfolded wing coordinates, so they squash when folding)
+      float ux = u * halfW - spotX;
+      float s1 = 1.0f - (ux * ux + dy1 * dy1) / (spotR1 * spotR1);
+      float s2 = 1.0f - (ux * ux + dy2 * dy2) / (spotR2 * spotR2);
+      float s = s1 > s2 ? s1 : s2;
+      if (s > 0.0f) {
+        uint32_t sc = SEGMENT.color_from_palette((uint8_t)(idx + 128), false, true, 0, 255);
+        c = color_blend(c, sc, (uint8_t)(s * 230.0f));
+        bri += 0.25f * s * shade;
+      }
+      if (SEGMENT.check3) {                                  // bright wing rim
+        float rim = 1.0f - fabsf(wingW - 0.5f - dd);
+        if (rim > 0.0f) { c = color_blend(c, white, (uint8_t)(rim * 150.0f)); bri += 0.30f * rim; }
+      }
+      if (bri > 1.0f) bri = 1.0f;
+      SEGMENT.setPixelColorXY(x, y, color_fade(c, (uint8_t)(bri * 255.0f), true));
+    }
+  }
+}
+static const char _data_FX_MODE_2DFLAPPINGWINGS[] PROGMEM = "Flapping Wings@!,Fold depth,Color drift,,,Glide,Sound,Edge;;!;2v;sx=80,ix=200,c1=24,pal=13";
+
 #ifndef WLED_DISABLE_PARTICLESYSTEM2D
 
 /*
@@ -11182,6 +11403,8 @@ void WS2812FX::setupEffectData() {
   addEffect(FX_MODE_2DOCTOPUS, &mode_2Doctopus, _data_FX_MODE_2DOCTOPUS);
   addEffect(FX_MODE_2DWAVINGCELL, &mode_2Dwavingcell, _data_FX_MODE_2DWAVINGCELL);
   addEffect(FX_MODE_2DAKEMI, &mode_2DAkemi, _data_FX_MODE_2DAKEMI); // audio
+  addEffect(FX_MODE_2DFLAPPINGWINGS, &mode_2DFlappingWings, _data_FX_MODE_2DFLAPPINGWINGS); // butterfly pendant custom, optional audio
+  addEffect(FX_MODE_RAIN_BUILD, &mode_rain_build, _data_FX_MODE_RAIN_BUILD); // butterfly pendant custom
 
 #ifndef WLED_DISABLE_PARTICLESYSTEM2D
   addEffect(FX_MODE_PARTICLEVOLCANO, &mode_particlevolcano, _data_FX_MODE_PARTICLEVOLCANO);

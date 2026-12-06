@@ -1,0 +1,5 @@
+{
+  "name": "wowautoswitch",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}

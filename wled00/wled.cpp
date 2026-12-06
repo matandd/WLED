@@ -517,12 +517,22 @@ void WLED::setup()
   WiFi.persistent(false); // on ESP8266 using NVM for wifi config has no benefit of faster connection
   #endif
   WiFi.onEvent(WiFiEvent);
-  WiFi.mode(WIFI_STA); // enable scanning
-  findWiFi(true);      // start scanning for available WiFi-s
+  pendantWifiBootInit(); // butterfly pendant: saved Wi-Fi on/off state, honoured before any radio starts
+  if (pendantWifiOff) {
+    WiFi.mode(WIFI_OFF); // radio stays off (no AP, no STA)
+  } else {
+    WiFi.mode(WIFI_STA); // enable scanning
+    findWiFi(true);      // start scanning for available WiFi-s
+  }
 
   // all GPIOs are allocated at this point
   serialCanRX = !PinManager::isPinAllocated(hardwareRX); // Serial RX pin (GPIO 3 on ESP32 and ESP8266)
   serialCanTX = !PinManager::isPinAllocated(hardwareTX) || PinManager::getPinOwner(hardwareTX) == PinOwner::DebugOut; // Serial TX pin (GPIO 1 on ESP32 and ESP8266)
+#if ARDUINO_USB_CDC_ON_BOOT
+  // C3 USB-Serial/JTAG: Serial is the USB CDC port, not UART0 (whose RX is GPIO20, the T5848 WS pin).
+  serialCanRX = true;
+  serialCanTX = true;
+#endif
 
   #ifdef WLED_ENABLE_ADALIGHT
   //Serial RX (Adalight, Improv, Serial JSON) only possible if GPIO3 unused
@@ -643,6 +653,7 @@ void WLED::beginStrip()
 
 void WLED::initAP(bool resetAP)
 {
+  if (pendantWifiOff) return; // butterfly pendant: radio is off
   if (apBehavior == AP_BEHAVIOR_BUTTON_ONLY && !resetAP)
     return;
 
@@ -886,6 +897,7 @@ void WLED::handleConnection()
   #ifdef WLED_DEBUG
   const unsigned long nowS = now/1000;
   #endif
+  if (pendantWifiOff) return; // butterfly pendant: Wi-Fi switched off by button, never reconnect or re-open the AP
   const bool wifiConfigured = WLED_WIFI_CONFIGURED;
 
   // ignore connection handling if WiFi is configured and scan still running

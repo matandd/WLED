@@ -305,6 +305,15 @@ int  getSignalQuality(int rssi);
 void fillMAC2Str(char *str, const uint8_t *mac);
 void fillStr2MAC(uint8_t *mac, const char *str);
 int  findWiFi(bool doScan = false);
+
+// butterfly pendant: Wi-Fi on/off toggle (pendant_wifi.cpp)
+extern bool pendantWifiOff;
+void pendantWifiBootInit();             // read saved state (+ button-held-at-boot escape); call before WiFi starts
+void pendantWifiSet(bool off);          // true = radio fully off, false = restore normal WLED Wi-Fi; persists
+void pendantFlash(uint32_t color, uint16_t ms);
+void pendantWifiFeedback();             // blue = on, amber = off
+void pendantFlashLoop();
+void pendantFlashOverlay();
 bool isWiFiConfigured();
 void installIPv6RABlocker();
 void WiFiEvent(WiFiEvent_t event);

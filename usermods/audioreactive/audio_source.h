@@ -171,7 +171,11 @@ class I2SSource : public AudioSource {
       _config = {
         .mode = i2s_mode_t(I2S_MODE_MASTER | I2S_MODE_RX),
         .sample_rate = _sampleRate,
+#if defined(PENDANT_T5848)
+        .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,   // T5848 LPM: 16-bit words
+#else
         .bits_per_sample = I2S_SAMPLE_RESOLUTION,
+#endif
         .channel_format = I2S_MIC_CHANNEL,
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 2, 0)
         .communication_format = i2s_comm_format_t(I2S_COMM_FORMAT_STAND_I2S),
@@ -180,7 +184,11 @@ class I2SSource : public AudioSource {
         .dma_buf_count = 8,
         .dma_buf_len = _blockSize,
         .use_apll = 0,
+#if defined(PENDANT_T5848)
+        .bits_per_chan = (i2s_bits_per_chan_t)24,       // 2 x 24-bit slots = 48 BCLK/frame
+#else
         .bits_per_chan = I2S_data_size,
+#endif
 #else
         .communication_format = i2s_comm_format_t(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB),
         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,

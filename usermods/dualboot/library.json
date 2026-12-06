@@ -1,0 +1,5 @@
+{
+  "name": "dualboot",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}
