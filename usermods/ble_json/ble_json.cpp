@@ -10,27 +10,21 @@
 #include "wled.h"
 #include <NimBLEDevice.h>
 #include <atomic>
+#include "freertos/semphr.h"
+#include "esp_coexist.h"
 
-#ifndef BLEJSON_MAX_RX
-#define BLEJSON_MAX_RX 8192        // largest accepted request (bytes of JSON)
-#endif
-#ifndef BLEJSON_MAX_TX
-#define BLEJSON_MAX_TX 16384       // largest response we will build (effects list is ~4-5 KB)
-#endif
+// protocol state machine (RX reassembly, request hand-off, TX chunking): shared with the host-side test in test/
+#define BJ_LOCK_T SemaphoreHandle_t
+#define BJ_TAKE(c) xSemaphoreTake((c).lock, portMAX_DELAY)
+#define BJ_GIVE(c) xSemaphoreGive((c).lock)
+#include "ble_json_core.h"
+
 #ifndef BLEJSON_DEFAULT_ENABLED
 #define BLEJSON_DEFAULT_ENABLED true
 #endif
 #define BLEJSON_PROTO          1
 #define BLEJSON_LOCK_ID        40    // owner id for requestJSONBufferLock (debug only)
-#define BLEJSON_RX_TIMEOUT_MS  3000  // drop a half-received message after this long without chunks
-#define BLEJSON_PUSH_SETTLE_MS 60    // coalesce bursts of state changes (sliders, transitions)
-#define BLEJSON_PUSH_MAX_MS    250   // ...but never delay a pending push longer than this
-#define BLEJSON_CHUNKS_PER_LOOP 4    // notifications sent per loop() pass; keeps LED timing smooth
-
-// chunk header byte
-#define BLEJSON_F_START 0x80
-#define BLEJSON_F_END   0x40
-#define BLEJSON_SEQ_MSK 0x3F
+#define BLEJSON_WATCHDOG_MS    4000  // msys still depleted this long after tx went idle: restart the BLE stack
 
 // "WLED BLE JSON" service: 6f0e0001-a3c4-4b8e-9d3e-1d7a5e0c2b10
 #define BLEJSON_SVC_UUID  "6f0e0001-a3c4-4b8e-9d3e-1d7a5e0c2b10"
@@ -41,18 +35,20 @@
 // defined in wled00/json.cpp but not declared in fcn_declare.h
 void serializePalettes(JsonObject root, int page);
 
-// error codes sent to the client (WLED's own ERR_* where one fits)
-enum : uint8_t {
-  BJE_JSON = ERR_JSON,          // 9  body is not a JSON object
-  BJE_BUSY = ERR_CONCURRENCY,   // 2  previous request still being processed
-  BJE_NOBUF = ERR_NOBUF,        // 3  WLED JSON buffer stayed locked
-  BJE_NOTIMPL = ERR_NOT_IMPL,   // 4  unknown "rq"
-  BJE_OVERSIZE = 40,            //    declared length > BLEJSON_MAX_RX
-  BJE_SEQ = 41,                 //    chunk out of order / lost / no START
-  BJE_LENGTH = 42,              //    END reached but byte count != declared length
-  BJE_TIMEOUT = 43,             //    message not completed in time
-  BJE_TOOBIG = 44               //    response would exceed BLEJSON_MAX_TX
-};
+static_assert(BJE_JSON == ERR_JSON && BJE_BUSY == ERR_CONCURRENCY && BJE_NOBUF == ERR_NOBUF && BJE_NOTIMPL == ERR_NOT_IMPL,
+              "ble_json_core.h error codes must match WLED's ERR_*");
+
+
+// AP_START / STA_START fire after the radio is up (softAP and WiFi.mode are asynchronous).
+// A STA_START from setup()'s WiFi.mode(WIFI_STA) is ignored until initConnection() has run (see blejsonWifiReady).
+static std::atomic<uint32_t> blejsonRadioAt{0};
+static std::atomic<bool>     blejsonRadioEvent{false};
+static void blejsonOnWifi(WiFiEvent_t ev) {
+  if (ev == ARDUINO_EVENT_WIFI_AP_START || ev == ARDUINO_EVENT_WIFI_STA_START) {
+    blejsonRadioAt = millis();
+    blejsonRadioEvent = true;
+  }
+}
 
 static const char _name[] PROGMEM = "BLE JSON";
 static const char _enabled[] PROGMEM = "enabled";
@@ -73,30 +69,14 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
   std::string currentAdvName;
   uint32_t heapBefore = 0, heapAfter = 0;
 
-  // ---- shared between host task and main task (guarded by lock) ----
-  SemaphoreHandle_t lock = nullptr;
-  std::string rxBuf;                  // message being assembled (host task)
-  size_t rxExpected = 0;
-  uint8_t rxSeq = 0;
-  bool rxActive = false, rxDiscard = false;
-  uint32_t rxLastChunk = 0;
-  std::string rxReady;                // complete message waiting for loop()
-  bool rxReadyValid = false;
-  uint8_t pendingError = 0;           // error raised in host task, reported by loop()
-  std::atomic<uint16_t> conn{BLE_HS_CONN_HANDLE_NONE};
-  std::atomic<bool> subscribed{false};
-  std::atomic<uint16_t> mtu{23};
+  BleJsonCore core;                   // protocol state machine (ble_json_core.h)
 
-  // ---- outgoing (main task only) ----
-  std::string tx;                     // framed message currently being sent
-  size_t txOff = 0;
-  uint8_t txSeq = 0;
-  bool stateDirty = false;
-  std::atomic<bool> changeFlag{false};  // set from any task (web handler runs on async_tcp, NimBLE on host task)
-  uint32_t dirtySince = 0, lastChange = 0;
-
-  void take() { xSemaphoreTake(lock, portMAX_DELAY); }
-  void give() { xSemaphoreGive(lock); }
+  // ---- health / diagnostics (main task) ----
+  uint32_t bleRestarts = 0, advRestarts = 0, advBounces = 0;
+  uint32_t notConnAdvOffSince = 0, msysLowSince = 0, lastBounce = 0, bleStartedAt = 0;
+  int msysTotal = 0, msysBase = 0;
+  wifi_mode_t lastWifiMode = WIFI_MODE_MAX;  // not a real mode: first compare always looks like a change
+  bool fastAdv = true;
 
   const char* nameToAdvertise() { return advName[0] ? advName : serverDescription; }
 
@@ -117,38 +97,58 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     rx->setCallbacks(this);
     txChar->setCallbacks(this);
     updateInfoChar();          // services start with the GATT server, which advertising start() brings up
-    configureAdvertising();
-    NimBLEDevice::getAdvertising()->start();
+    fastAdv = true;
+    configureAdvertising(true);
+    bool started = NimBLEDevice::getAdvertising()->start();
+    lastBounce = millis();
+    bleStartedAt = lastBounce;
+    lastWifiMode = WiFi.getMode();
     running = true;
+    msysTotal = os_msys_count(); msysBase = os_msys_num_free(); core.msysMinFree = msysBase; msysLowSince = 0; notConnAdvOffSince = 0;
     heapAfter = ESP.getFreeHeap();
-    Serial.printf("[ble_json] started as '%s', heap %u -> %u (BLE uses %d B)\n",
-                  currentAdvName.c_str(), (unsigned)heapBefore, (unsigned)heapAfter, (int)heapBefore - (int)heapAfter);
+    int coex = (int)esp_coex_preference_set(ESP_COEX_PREFER_BT);
+    Serial.printf("[ble_json] started as '%s', heap %u -> %u (BLE uses %d B), adv start %d, gap_active %d, coex_bt %d\n",
+                  currentAdvName.c_str(), (unsigned)heapBefore, (unsigned)heapAfter,
+                  (int)heapBefore - (int)heapAfter, (int)started, (int)gapAdvertising(), coex);
   }
 
-  void configureAdvertising() {
-    // 128-bit UUID (18 B) + flags (3 B) fill most of the 31-byte advertisement; the name goes in the scan response
+  static void logAdvBytes(const char* tag, const std::vector<uint8_t>& p) {
+    Serial.printf("%s %u B [", tag, (unsigned)p.size());
+    for (size_t i = 0; i < p.size(); i++) Serial.printf("%s%02x", i ? " " : "", p[i]);
+    Serial.printf("]");
+  }
+
+  // 128-bit UUID (18 B) + flags (3 B) = 21 B of the 31-byte advertisement; the name goes in the scan response.
+  void configureAdvertising(bool fast) {
     NimBLEAdvertisementData adv, rsp;
     adv.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
     adv.setCompleteServices(NimBLEUUID(BLEJSON_SVC_UUID));
     rsp.setName(currentAdvName.substr(0, 29));
     NimBLEAdvertising* a = NimBLEDevice::getAdvertising();
-    a->setAdvertisementData(adv);
-    a->setScanResponseData(rsp);
+    uint16_t mn = fast ? BLEJSON_ADV_ITVL_FAST_MIN : BLEJSON_ADV_ITVL_SLOW_MIN;
+    uint16_t mx = fast ? BLEJSON_ADV_ITVL_FAST_MAX : BLEJSON_ADV_ITVL_SLOW_MAX;
+    a->setMinInterval(mn);
+    a->setMaxInterval(mx);
     a->enableScanResponse(true);
-    a->setMinInterval(320);   // 200 ms (units of 0.625 ms): quick enough to find, light on battery
-    a->setMaxInterval(480);   // 300 ms
+    bool okAdv = a->setAdvertisementData(adv);
+    bool okRsp = a->setScanResponseData(rsp);
+    Serial.printf("[ble_json] adv interval %u-%u (%.0f-%.0f ms), set_data %d, set_rsp %d; ",
+                  mn, mx, mn * 0.625, mx * 0.625, (int)okAdv, (int)okRsp);
+    logAdvBytes("adv", adv.getPayload());
+    Serial.print("; ");
+    logAdvBytes("scan rsp", rsp.getPayload());
+    Serial.printf("; name '%s' is in the scan response (128-bit service UUID + flags are in the adv PDU, %u/31 B)\n",
+                  currentAdvName.c_str(), (unsigned)adv.getPayload().size());
   }
 
   void stopBle() {
     if (!running) return;
     NimBLEDevice::getAdvertising()->stop();
-    uint16_t c = conn.load();
+    uint16_t c = core.conn.load();
     if (c != BLE_HS_CONN_HANDLE_NONE && server) server->disconnect(c);
     NimBLEDevice::deinit(true);   // joins the host task; no callbacks after this returns
     server = nullptr; txChar = nullptr; infoChar = nullptr;
-    take(); resetRx(); rxReadyValid = false; rxReady.clear(); pendingError = 0; give();
-    conn = BLE_HS_CONN_HANDLE_NONE; subscribed = false; mtu = 23;
-    tx.clear(); txOff = 0; stateDirty = false;
+    core.resetAll();
     running = false;
   }
 
@@ -158,120 +158,113 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     char buf[256];
     snprintf(buf, sizeof(buf),
       "{\"pv\":%d,\"name\":\"%s\",\"ver\":\"%s\",\"leds\":%u,\"mac\":\"%s\",\"maxrx\":%u,\"maxtx\":%u}",
-      BLEJSON_PROTO, serverDescription, versionString, (unsigned)strip.getLengthTotal(), escapedMac.c_str(),
+      BLEJSON_PROTO, serverDescription, versionString, (unsigned)strip.getLengthPhysical(), escapedMac.c_str(),
       (unsigned)BLEJSON_MAX_RX, (unsigned)BLEJSON_MAX_TX);
     infoChar->setValue(buf);
   }
 
   // ================= host-task side: reassembly =================
-  void resetRx() { rxBuf.clear(); rxBuf.shrink_to_fit(); rxExpected = 0; rxSeq = 0; rxActive = false; rxDiscard = false; }
-
-  void failRx(uint8_t code) { resetRx(); rxDiscard = true; pendingError = code; }
-
   void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& ci) override {
     NimBLEAttValue v = c->getValue();
-    const uint8_t* d = v.data();
-    size_t n = v.size();
-    if (n < 1) return;
-    const uint8_t h = d[0];
-    take();
-    rxLastChunk = millis();
-    if (h & BLEJSON_F_START) {
-      if (rxActive) { /* a new START aborts an unfinished message silently */ }
-      resetRx();
-      if (n < 3) { failRx(BJE_SEQ); give(); return; }
-      rxExpected = d[1] | (d[2] << 8);
-      if (rxExpected == 0 || rxExpected > BLEJSON_MAX_RX) { failRx(BJE_OVERSIZE); if (h & BLEJSON_F_END) rxDiscard = false; give(); return; }
-      if ((h & BLEJSON_SEQ_MSK) != 0) { failRx(BJE_SEQ); give(); return; }
-      rxBuf.reserve(rxExpected);
-      rxActive = true; rxSeq = 0;
-      d += 3; n -= 3;
-    } else {
-      if (rxDiscard) { if (h & BLEJSON_F_END) rxDiscard = false; give(); return; }  // swallow rest of a rejected message
-      if (!rxActive || (h & BLEJSON_SEQ_MSK) != ((rxSeq + 1) & BLEJSON_SEQ_MSK)) { failRx(BJE_SEQ); if (h & BLEJSON_F_END) rxDiscard = false; give(); return; }
-      rxSeq = h & BLEJSON_SEQ_MSK;
-      d += 1; n -= 1;
-    }
-    if (rxBuf.size() + n > rxExpected) { failRx(BJE_LENGTH); if (h & BLEJSON_F_END) rxDiscard = false; give(); return; }
-    rxBuf.append(reinterpret_cast<const char*>(d), n);
-    if (h & BLEJSON_F_END) {
-      if (rxBuf.size() != rxExpected) { failRx(BJE_LENGTH); rxDiscard = false; }
-      else if (rxReadyValid) { resetRx(); pendingError = BJE_BUSY; }
-      else { rxReady.swap(rxBuf); rxReadyValid = true; resetRx(); }
-    }
-    give();
+    core.onWrite(v.data(), v.size(), millis());
   }
 
   void onSubscribe(NimBLECharacteristic* c, NimBLEConnInfo& ci, uint16_t subValue) override {
-    if (c == txChar) { subscribed = (subValue & 0x0001) != 0; if (subscribed) changeFlag = true; }
+    if (c == txChar) { core.subscribed = (subValue & 0x0001) != 0; if (core.subscribed) core.changeFlag = true; }
   }
 
   void onConnect(NimBLEServer* s, NimBLEConnInfo& ci) override {
-    conn = ci.getConnHandle();
-    mtu = ci.getMTU();
+    core.resetLinkHost();
+    core.conn = ci.getConnHandle();
+    core.mtu = ci.getMTU();
     // ask for a 15-30 ms interval while connected (snappy UI); the phone has the final say
     s->updateConnParams(ci.getConnHandle(), 12, 24, 0, 400);
   }
 
   void onDisconnect(NimBLEServer* s, NimBLEConnInfo& ci, int reason) override {
-    conn = BLE_HS_CONN_HANDLE_NONE; subscribed = false; mtu = 23;
-    take(); resetRx(); pendingError = 0; give();   // a half-sent request is dropped; advertising restarts automatically
+    core.conn = BLE_HS_CONN_HANDLE_NONE; core.mtu = 23;
+    core.resetLinkHost();   // half-received request, queued reply and pending push all belong to the dead link
+    // the library restarts advertising (advertiseOnDisconnect); loop() double-checks and restarts it if not
   }
 
-  void onMTUChange(uint16_t m, NimBLEConnInfo& ci) override { mtu = m; }
+  void onMTUChange(uint16_t m, NimBLEConnInfo& ci) override { core.mtu = m; }
 
   // ================= main-task side =================
-  void markDirty() {
-    uint32_t now = millis();
-    if (!stateDirty) dirtySince = now;
-    stateDirty = true; lastChange = now;
-  }
-
-  // frame `body` into tx; returns false if too big
-  bool queueTx(const char* body, size_t len) {
-    if (len == 0 || len > BLEJSON_MAX_TX) return false;
-    tx.clear();
-    tx.reserve(len + 2);
-    tx.push_back(char(len & 0xFF)); tx.push_back(char(len >> 8));
-    tx.append(body, len);
-    txOff = 0; txSeq = 0;
-    return true;
-  }
-
-  void queueError(uint8_t code, const char* rid) {
-    char b[96];
-    int n = rid && *rid ? snprintf(b, sizeof(b), "{\"error\":%u,\"rid\":\"%.32s\"}", code, rid)
-                        : snprintf(b, sizeof(b), "{\"error\":%u}", code);
-    queueTx(b, n);
-  }
-
   // serialize pDoc (lock held) into tx
   void queueDoc(const char* rid) {
     if (rid && *rid) (*pDoc)["rid"] = rid;
     size_t len = measureJson(*pDoc);
-    if (len > BLEJSON_MAX_TX) { queueError(BJE_TOOBIG, rid); return; }
+    if (len > BLEJSON_MAX_TX) { core.queueError(BJE_TOOBIG, rid); return; }
     std::string body; body.resize(len + 1);
     body.resize(serializeJson(*pDoc, &body[0], len + 1));
-    queueTx(body.data(), body.size());
+    core.queueTx(body.data(), body.size());
   }
 
-  // push chunks of tx; each chunk = header + (START: 2-byte length already at tx[0..1]) payload
-  void pump() {
-    if (tx.empty() || !txChar) return;
-    uint16_t c = conn.load();
-    if (c == BLE_HS_CONN_HANDLE_NONE || !subscribed) { tx.clear(); txOff = 0; return; }
-    size_t room = (size_t)mtu.load() - 3 - 1;    // ATT notify payload minus our header byte
-    if (room > 511) room = 511;
-    uint8_t chunk[512];
-    for (int i = 0; i < BLEJSON_CHUNKS_PER_LOOP && txOff < tx.size(); i++) {
-      size_t n = std::min(room, tx.size() - txOff);
-      uint8_t h = (txOff == 0 ? BLEJSON_F_START : 0) | (txOff + n == tx.size() ? BLEJSON_F_END : 0) | (txSeq & BLEJSON_SEQ_MSK);
-      chunk[0] = h;
-      memcpy(chunk + 1, tx.data() + txOff, n);
-      if (!txChar->notify(chunk, n + 1, c)) return;   // out of buffers: retry the same chunk next loop
-      txOff += n; txSeq++;
+  bool notifyChunk(const uint8_t* d, size_t n, uint16_t c) { return txChar && txChar->notify(d, n, c); }
+
+  // True GAP state, never a stored "we called start()" flag. NimBLE's isAdvertising() is ble_gap_adv_active().
+  bool gapAdvertising() {
+    NimBLEAdvertising* a = NimBLEDevice::getAdvertising();
+    return a && a->isAdvertising();
+  }
+
+  // stop then start so a stale host "active" flag cannot make start() a no-op
+  bool bounceAdvertising(const char* why) {
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    if (!adv) return false;
+    adv->stop();
+    bool ok = adv->start();
+    lastBounce = millis();
+    Serial.printf("[ble_json] advertising bounce (%s) -> %d, gap_active %d\n",
+                  why, (int)ok, (int)gapAdvertising());
+    return ok;
+  }
+
+  // stack health: restart advertising if GAP says it stopped, bounce only on a Wi-Fi radio event or mode change (rate-limited)
+  // after a Wi-Fi mode change, restart the BLE stack if the mbuf pool stays depleted
+  void watchdog() {
+    const uint32_t now = millis();
+    const bool connected = core.conn.load() != BLE_HS_CONN_HANDLE_NONE;
+    const bool gapActive = gapAdvertising();
+
+    bool wantBounce = false;
+    wifi_mode_t mode = WiFi.getMode();
+    if (mode != lastWifiMode) { lastWifiMode = mode; wantBounce = true; }
+    if (blejsonRadioEvent.exchange(false)) wantBounce = true;
+
+    BleJsonAdvAction act = blejsonAdvWatch(connected, gapActive, now, notConnAdvOffSince, wantBounce, lastBounce);
+    if (act == BleJsonAdvAction::Start) {
+      advRestarts++;
+      bool ok = bounceAdvertising("gap not active");
+      notConnAdvOffSince = ok ? 0 : now - BLEJSON_ADV_WATCH_MS + 500;
+      if (!ok && advRestarts % 6 == 0) { restartBle("advertising will not start"); return; }
+    } else if (act == BleJsonAdvAction::Bounce) {
+      advBounces++;
+      bounceAdvertising(wantBounce ? "wifi radio" : "rate-limited reason");
     }
-    if (txOff >= tx.size()) { tx.clear(); txOff = 0; }
+
+    // after 30 s, drop to a slower interval (one bounce) and give coex back to balance
+    if (fastAdv && bleStartedAt && now - bleStartedAt >= BLEJSON_ADV_FAST_MS) {
+      fastAdv = false;
+      configureAdvertising(false);
+      if (!connected) { advBounces++; bounceAdvertising("slow interval"); }
+      esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+    }
+
+    // idle (nothing queued, nothing sent for a while) yet blocks are not back in the pool: they leaked
+    const int fr = os_msys_num_free();
+    if (fr < core.msysMinFree) core.msysMinFree = fr;
+    if (core.tx.empty() && now - core.lastTxActivity > 1000 && fr < msysBase - 2) {
+      if (!msysLowSince) msysLowSince = now;
+      else if (now - msysLowSince > BLEJSON_WATCHDOG_MS) { restartBle("msys depleted while idle"); return; }
+    } else msysLowSince = 0;
+  }
+
+  void restartBle(const char* why) {
+    Serial.printf("[ble_json] restarting BLE stack: %s (msys free %d/%d, notify ok %u fail %u)\n",
+                  why, os_msys_num_free(), msysTotal, (unsigned)core.notifyOk, (unsigned)core.notifyFail);
+    bleRestarts++;
+    stopBle();            // loop() starts it again on the next pass
   }
 
   // handle one complete request (main task). Returns false if it must be retried later.
@@ -280,7 +273,7 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     pDoc->clear();
     DeserializationError err = deserializeJson(*pDoc, msg.data(), msg.size());
     JsonObject root = pDoc->as<JsonObject>();
-    if (err || root.isNull()) { releaseJSONBufferLock(); queueError(BJE_JSON, nullptr); return true; }
+    if (err || root.isNull()) { releaseJSONBufferLock(); core.queueError(BJE_JSON, nullptr); return true; }
 
     char rid[33] = "";
     if (root["rid"].is<const char*>()) strlcpy(rid, root["rid"], sizeof(rid));
@@ -301,18 +294,18 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     if (!rq[0]) {
       (*pDoc)["success"] = true;
     } else if (!strcmp(rq, "state")) {
-      JsonObject s = pDoc->createNestedObject("state"); serializeState(s); stateDirty = false;
+      JsonObject s = pDoc->createNestedObject("state"); serializeState(s); core.stateDirty = false;
     } else if (!strcmp(rq, "info")) {
       JsonObject i = pDoc->createNestedObject("info"); serializeInfo(i);
     } else if (!strcmp(rq, "si")) {
-      JsonObject s = pDoc->createNestedObject("state"); serializeState(s); stateDirty = false;
+      JsonObject s = pDoc->createNestedObject("state"); serializeState(s); core.stateDirty = false;
       JsonObject i = pDoc->createNestedObject("info"); serializeInfo(i);
     } else if (!strcmp(rq, "eff")) {
       JsonArray a = pDoc->createNestedArray("effects"); serializeModeNames(a);
     } else if (!strcmp(rq, "pal")) {
       (*pDoc)["palettes"] = serialized((const __FlashStringHelper*)JSON_palette_names);
     } else {
-      releaseJSONBufferLock(); queueError(BJE_NOTIMPL, rid); return true;
+      releaseJSONBufferLock(); core.queueError(BJE_NOTIMPL, rid); return true;
     }
     queueDoc(rid);
     releaseJSONBufferLock();
@@ -326,7 +319,7 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     serializeState(s);
     queueDoc(nullptr);
     releaseJSONBufferLock();
-    stateDirty = false;
+    core.stateDirty = false;
   }
 
   void keepModemSleep() {
@@ -337,14 +330,18 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
 
  public:
   void setup() override {
-    lock = xSemaphoreCreateMutex();
-    if (!lock) enabled = false;
+    core.lock = xSemaphoreCreateMutex();
+    if (!core.lock) enabled = false;
+    WiFi.onEvent(blejsonOnWifi);
   }
 
   void loop() override {
-    if (!lock) return;
+    if (!core.lock) return;
     const bool want = enabled && !pausedForUpdate;
-    if (want && !running) { keepModemSleep(); startBle(); }
+    // Defer the first start until the AP/STA radio is actually up (see blejsonWifiReady).
+    if (want && !running && blejsonWifiReady(pendantWifiOff, lastReconnectAttempt, blejsonRadioAt.load(), millis())) {
+      keepModemSleep(); startBle();
+    }
     else if (!want && running) stopBle();
     if (!running) return;
     keepModemSleep();
@@ -355,49 +352,24 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
       NimBLEDevice::setDeviceName(currentAdvName);
       bool adv = NimBLEDevice::getAdvertising()->isAdvertising();
       if (adv) NimBLEDevice::getAdvertising()->stop();
-      configureAdvertising();
+      configureAdvertising(fastAdv);
       if (adv) NimBLEDevice::getAdvertising()->start();
       updateInfoChar();
     }
 
-    if (changeFlag.exchange(false)) markDirty();
-
-    // 1. send whatever is in flight first (keeps responses in order)
-    pump();
-    if (!tx.empty()) return;
-
-    // 2. errors and timeouts from the host task
-    uint8_t err = 0;
-    std::string req; bool haveReq = false;
-    take();
-    if (rxActive && millis() - rxLastChunk > BLEJSON_RX_TIMEOUT_MS) { resetRx(); pendingError = BJE_TIMEOUT; }
-    err = pendingError; pendingError = 0;
-    if (!err && rxReadyValid) { req.swap(rxReady); haveReq = true; }
-    give();
-    if (err) { queueError(err, nullptr); pump(); return; }
-
-    // 3. a complete request
-    if (haveReq) {
-      if (!handleRequest(req)) {             // JSON buffer busy: put it back and retry next pass
-        take(); if (!rxReadyValid) { rxReady.swap(req); rxReadyValid = true; } give();
-      } else {
-        req.clear(); req.shrink_to_fit();
-      }
-      pump();
-      return;
-    }
-
-    // 4. coalesced state push for changes from any source (button, web UI, presets, playlists, BLE itself)
-    if (stateDirty && subscribed && conn.load() != BLE_HS_CONN_HANDLE_NONE) {
-      uint32_t now = millis();
-      if (now - lastChange >= BLEJSON_PUSH_SETTLE_MS || now - dirtySince >= BLEJSON_PUSH_MAX_MS) { pushState(); pump(); }
-    } else if (conn.load() == BLE_HS_CONN_HANDLE_NONE) {
-      stateDirty = false;
-    }
+    core.consumeLinkReset();
+    watchdog();
+    if (!running) return;
+    // protocol engine: flush tx, report errors, run a complete request, push state changes (ble_json_core.h)
+    core.step(millis(),
+              [this](const std::string& req) { return handleRequest(req); },
+              [this](const uint8_t* d, size_t n, uint16_t c) { return notifyChunk(d, n, c); },
+              []() { return os_msys_num_free(); },
+              [this]() { pushState(); });
   }
 
   // may be called from the async web server task, so only raise an atomic flag here
-  void onStateChange(uint8_t mode) override { if (running) changeFlag = true; }
+  void onStateChange(uint8_t mode) override { if (running) core.changeFlag = true; }
 
   void onUpdateBegin(bool begin) override { pausedForUpdate = begin; if (begin) stopBle(); }
 
@@ -405,7 +377,7 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
   void addToJsonState(JsonObject& root) override {
     JsonObject b = root.createNestedObject(F("ble"));
     b["on"] = enabled;
-    b[F("conn")] = conn.load() != BLE_HS_CONN_HANDLE_NONE;
+    b[F("conn")] = core.conn.load() != BLE_HS_CONN_HANDLE_NONE;
   }
   void readFromJsonState(JsonObject& root) override {
     JsonObject b = root[F("ble")];
@@ -419,10 +391,17 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     if (user.isNull()) user = root.createNestedObject("u");
     JsonArray a = user.createNestedArray(FPSTR(_name));
     if (!running) { a.add(F("off")); return; }
-    if (conn.load() != BLE_HS_CONN_HANDLE_NONE) { a.add(F("connected, MTU ")); a.add(mtu.load()); }
-    else a.add(F("advertising"));
+    if (core.conn.load() != BLE_HS_CONN_HANDLE_NONE) { a.add(F("connected, MTU ")); a.add(core.mtu.load()); }
+    else if (gapAdvertising()) a.add(F("advertising"));
+    else a.add(F("idle"));
     JsonArray h = user.createNestedArray(F("BLE heap use"));
     h.add((int)heapBefore - (int)heapAfter); h.add(F(" B"));
+    JsonArray m = user.createNestedArray(F("BLE msys free"));
+    m.add(os_msys_num_free()); m.add(F("/")); m.add(msysTotal); m.add(F(" (min ")); m.add(core.msysMinFree); m.add(F(")"));
+    JsonArray t = user.createNestedArray(F("BLE tx ok/fail"));
+    t.add(core.notifyOk); t.add(F("/")); t.add(core.notifyFail);
+    JsonArray r = user.createNestedArray(F("BLE restarts"));
+    r.add(bleRestarts); r.add(F(" stack, ")); r.add(advRestarts); r.add(F(" adv, ")); r.add(advBounces); r.add(F(" bounce"));
   }
 
   void addToConfig(JsonObject& root) override {

@@ -43,7 +43,10 @@ bytes 1..2    : START chunk only: total JSON length, uint16 little-endian
 rest          : JSON bytes
 ```
 
-- Chunk size = ATT MTU - 3 (max 512). The device asks for MTU 517; iOS usually settles at 185, and 23 works too.
+- Chunk size: writes from the client may use up to ATT MTU - 3 (max 512). Notifications from the device are at most
+  240 B per chunk (header included) even when the MTU is larger, so one notification fits one HCI fragment and a
+  couple of NimBLE mbufs (v1 sent 512 B chunks and starved the host's mbuf pool). Clients must reassemble by the
+  START/END flags and must not assume a chunk size. The device asks for MTU 517; iOS usually settles at 185, and 23 works too.
 - A one-chunk message has header `0xC0` followed by the length.
 - The receiver checks the declared length up front (oversize is rejected on the first chunk) and on END.
   The sequence number catches chunks lost with write-without-response.
@@ -99,7 +102,16 @@ mutex. `loop()` takes WLED's JSON buffer lock (`requestJSONBufferLock`, the same
 use), parses into `pDoc`, and calls `deserializeState()`. That call already invokes `stateUpdated()` when something
 changed (which notifies WebSocket clients and usermods), so the usermod doesn't call it a second time.
 `onStateChange()` may run on the async web task, so it only sets an atomic flag. Notifications go out from `loop()`,
-4 chunks per pass, and a chunk that fails for lack of buffers is retried on the next pass.
+4 chunks per pass, and a chunk that fails for lack of buffers is retried on the next pass. Before each chunk the
+usermod checks `os_msys_num_free()` and sends nothing while fewer than 5 mbufs are free, so ATT write responses always
+have buffers. On connect and disconnect all RX/TX/push state is dropped.
+
+## Self-checks (v2)
+
+`loop()` restarts advertising if the device is neither connected nor advertising for 1.5 s, and restarts the BLE stack
+if the mbuf pool stays depleted for 4 s while nothing is being sent. Both log a line on USB serial
+(`[ble_json] not advertising ...`, `[ble_json] restarting BLE stack: ...`). `/json/info` → `u` shows `BLE msys free`
+(now/total, lowest seen), `BLE tx ok/fail` and `BLE restarts`.
 
 ## Wi-Fi coexistence
 
@@ -111,3 +123,31 @@ setting isn't changed.
 
 At start the usermod prints `[ble_json] started as '<name>', heap A -> B (BLE uses N B)` to USB serial. It also
 shows "BLE JSON" and "BLE heap use" in `/json/info` → `u` (the Info page).
+
+## Source layout and tests
+
+`ble_json_core.h` holds the protocol state machine (RX reassembly, hand-off to the main task, TX chunking, push
+coalescing) with no NimBLE or WLED dependency. `ble_json.cpp` wires it to NimBLE and WLED's JSON functions.
+`test/run_tests.sh` compiles the core natively with a mock link and mock WLED handler and replays the board-test
+sequence (si, writes, framing errors, push, disconnect/reconnect). `test/v2/ble_json_core.h` is the v2 logic and
+must fail the test; the current header must pass. Needs a C++17 compiler (`CXX="python3 -m ziglang c++"` works).
+
+## Boot and advertising
+
+BLE starts from `loop()`, not `setup()`, and only after the Wi-Fi radio is actually up:
+`blejsonWifiReady` waits for an `AP_START` or `STA_START` event that occurs *after* WLED's first
+`initConnection()` (which does `WiFi.mode(WIFI_MODE_NULL)`), then 400 ms. A `STA_START` from setup()'s
+`WiFi.mode(WIFI_STA)` is ignored. If the pendant Wi-Fi toggle is already off, a 500 ms grace is enough.
+Fallback is 6 s if the event never arrives.
+
+The 31-byte advertisement holds flags + the 128-bit service UUID (21 B). The device name is in the scan
+response. Advertising is 100–150 ms for the first 30 s (discovery), then 300–500 ms. Software coexistence
+is on (`CONFIG_SW_COEXIST_ENABLE`); the usermod prefers Bluetooth for that 30 s window, then balance.
+Estimated extra average current of the fast window vs the slow one is about 1–2 mA (short adv PDUs); the
+AP itself is still ~90 mA.
+
+The watchdog uses `ble_gap_adv_active()`. It restarts advertising if GAP is down and nobody is connected,
+and it may bounce (stop+start, rate-limited to 2 s) on a Wi-Fi mode change or AP/STA start. It does **not**
+periodically kick while GAP reports active (v4 did, every 10 s, and scans missed the device).
+`/json/info` → `u` reports `advertising` only when GAP is active; otherwise `idle`.
+`test/test_adv.cpp` covers the ready-policy, a false GAP query, and the "no periodic kick" bounce rules.

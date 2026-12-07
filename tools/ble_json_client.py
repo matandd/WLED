@@ -7,6 +7,8 @@ macOS / Linux / Windows, Python 3.9+:
     ~/blejson-venv/bin/python ble_json_client.py --send '{"on":true,"bri":128}'
     ~/blejson-venv/bin/python ble_json_client.py --listen 60   # print state pushes only
     python3 ble_json_client.py --selftest                      # offline framing test, no BLE needed
+    ~/blejson-venv/bin/python ble_json_client.py --repro       # si -> write -> write -> reconnect -> write (v1 bug)
+    ~/blejson-venv/bin/python ble_json_client.py --stress 200  # 200 rounds of si + write, reports ATT errors
 
 macOS asks for Bluetooth permission for Terminal the first time (System Settings > Privacy & Security > Bluetooth).
 """
@@ -67,7 +69,28 @@ def selftest():
                 assert len(c) <= min(mtu - 3, 512)
                 msg = r.feed(c) or msg
             assert msg == body, (size, mtu)
-    print("selftest OK: framing round-trips for sizes 1..8192 and MTU 23..517")
+    # firmware (v2+) caps each notification value at 240 B regardless of MTU; the reassembler must not care
+    for size in (1, 239, 240, 241, 628, 2283, 4600, 16384):
+        for mtu in (23, 185, 517):
+            body = bytes(random.getrandbits(8) for _ in range(size))
+            r = Reassembler(); msg = None
+            for c in frame(body, min(mtu - 3, 240)):
+                assert len(c) <= 240
+                msg = r.feed(c) or msg
+            assert msg == body, (size, mtu)
+    # a START that interrupts an unfinished message restarts cleanly; a lost middle chunk is detected
+    r = Reassembler(); ch = frame(b"a" * 700, 240)
+    r.feed(ch[0]); assert r.feed(frame(b"hello", 240)[0]) == b"hello"
+    r = Reassembler(); r.feed(ch[0])
+    try: r.feed(ch[2]); raise SystemExit("gap not detected")
+    except ValueError: pass
+    # reply content checks used by --repro / --stress (the v2 bug returned {"error":9} where success was expected)
+    assert not reply_ok("write", {"error": 9}, "on1")[0]
+    assert not reply_ok("write", {"success": True, "rid": "other"}, "on1")[0]
+    assert reply_ok("write", {"success": True, "rid": "on1"}, "on1")[0]
+    assert reply_ok("si", {"state": {}, "info": {}, "rid": "si"}, "si")[0] and not reply_ok("si", {"success": True, "rid": "si"}, "si")[0]
+    assert reply_ok("error:4", {"error": 4, "rid": "nope"}, "nope")[0] and not reply_ok("error:4", {"error": 9}, "nope")[0]
+    print("selftest OK: framing round-trips for sizes 1..8192 and MTU 23..517 (and 240 B notify cap up to 16 KiB)")
 
 
 class Client:
@@ -139,8 +162,126 @@ async def find(name, timeout):
     return hits[0][0] if hits else None
 
 
+def reply_ok(kind, rep, rid):
+    """Content check for a reply. kind: 'si' (state+info), 'write' (success or state, no error), 'error:<code>'."""
+    if kind.startswith("error:"):
+        want = int(kind.split(":")[1])
+        return rep.get("error") == want, f"error {rep.get('error')} (want {want})"
+    if "error" in rep:
+        return False, f"error reply {rep.get('error')} ({ERRORS.get(rep.get('error'), '?')})"
+    if str(rep.get("rid")) != str(rid):
+        return False, f"rid {rep.get('rid')!r} != {rid!r}"
+    if kind == "si":
+        ok = "state" in rep and "info" in rep
+        return ok, "state+info" if ok else f"keys {list(rep.keys())}"
+    ok = rep.get("success") is True or "state" in rep
+    return ok, "success" if ok else f"keys {list(rep.keys())}"
+
+
+async def find_fast(name, timeout):
+    """Scan until the device shows up (by service UUID or name), up to `timeout` seconds."""
+    from bleak import BleakScanner
+    def match(d, adv):
+        n = adv.local_name or d.name or ""
+        return SVC in [u.lower() for u in adv.service_uuids] or (name and name.lower() in n.lower())
+    return await BleakScanner.find_device_by_filter(match, timeout=timeout)
+
+
+async def drain_stray(cl, label):
+    """Anything in the queue now that nobody asked for. State pushes are fine; error replies are not."""
+    bad = []
+    while not cl.q.empty():
+        obj, n = cl.q.get_nowait()
+        if "error" in obj: bad.append(obj)
+    if bad: print(f"  FAIL {label}: {len(bad)} unsolicited error reply(ies), first {bad[0]}")
+    return len(bad)
+
+
+async def run_step(cl, name, body, kind):
+    """One request with content verification. Returns (ok, detail)."""
+    rid = name.split()[0]
+    try:
+        rep, n, dt, _ = await cl.request(body, rid=rid)
+    except Exception as e:  # bleak raises BleakError / TimeoutError; ATT 0x11 shows up here
+        return False, f"{type(e).__name__}: {e}"
+    ok, detail = reply_ok(kind, rep, rid)
+    return ok, f"{detail}, {n} B in {dt*1000:.0f} ms"
+
+
+async def session(dev, steps, label):
+    """One connection: subscribe, then run steps [(name, body, kind)]; returns number of failures."""
+    from bleak import BleakClient
+    fails = 0
+    async with BleakClient(dev) as bc:
+        cl = Client(bc, verbose=False)
+        print(f"[{label}] connected, ATT MTU {bc.mtu_size} -> chunk {cl.chunk} B")
+        await bc.start_notify(TX, cl.on_notify)
+        await asyncio.sleep(0.5)
+        while not cl.q.empty(): cl.q.get_nowait()          # the push that follows subscribe
+        for name, body, kind in steps:
+            ok, detail = await run_step(cl, name, body, kind)
+            print(f"  {'PASS' if ok else 'FAIL'} {name}: {detail}")
+            fails += not ok
+            await asyncio.sleep(1.0)
+            fails += await drain_stray(cl, f"after {name}")
+        try:
+            info = await bc.read_gatt_char(INFO)
+            txt = info.decode(errors="replace"); print(f"  info: {txt}")
+            if json.loads(txt).get("leds") != 128: print("  FAIL INFO leds != 128"); fails += 1
+        except Exception as e:
+            print(f"  FAIL info read: {e}"); fails += 1
+    return fails
+
+
+async def repro(a):
+    """The v1/v2 failures: si, then writes (0x11 in v1, endless error replies in v2), then the first write after a
+    reconnect, then the device must advertise again (rescanned for up to 10 s). Replies are checked, not just ATT success."""
+    dev = await find(a.name, a.scan)
+    if not dev: print("no device found"); return 2
+    fails = await session(dev, [("si", {"rq": "si"}, "si"),
+                                ("on1 write", {"on": True, "bri": 128}, "write"),
+                                ("on2 write", {"on": True, "bri": 100}, "write"),
+                                ("nope rq", {"rq": "nope"}, "error:4")], "connection 1")
+    print("disconnected; rescanning for up to 10 s (device must advertise again)")
+    t0 = time.monotonic()
+    dev2 = await find_fast(a.name, 10)
+    if not dev2:
+        print("  FAIL device is not advertising 10 s after disconnect"); return 1
+    print(f"  PASS advertising again after {time.monotonic()-t0:.1f} s")
+    fails += await session(dev2, [("first-after-reconnect write", {"on": True, "bri": 128}, "write"),
+                                  ("si", {"rq": "si"}, "si"),
+                                  ("last write", {"bri": 90}, "write")], "connection 2")
+    print("\nREPRO " + ("PASSED (bug not present)" if not fails else f"FAILED: {fails} step(s)"))
+    return 1 if fails else 0
+
+
+async def stress(a):
+    from bleak import BleakClient
+    dev = await find(a.name, a.scan)
+    if not dev: print("no device found"); return 2
+    fails = 0
+    async with BleakClient(dev) as bc:
+        cl = Client(bc, verbose=False)
+        print(f"connected, ATT MTU {bc.mtu_size} -> chunk {cl.chunk} B; {a.stress} rounds of si + write, replies verified")
+        await bc.start_notify(TX, cl.on_notify)
+        await asyncio.sleep(0.5)
+        while not cl.q.empty(): cl.q.get_nowait()
+        for i in range(a.stress):
+            for name, body, kind in (("si", {"rq": "si"}, "si"), ("w", {"bri": 60 + (i % 5) * 20}, "write")):
+                ok, detail = await run_step(cl, name, body, kind)
+                if not ok or i < 2: print(f"  {'PASS' if ok else 'FAIL'} #{i} {name}: {detail}")
+                fails += not ok
+            await asyncio.sleep(0.2)
+            fails += await drain_stray(cl, f"round {i}")
+        info = await bc.read_gatt_char(INFO); print("info:", info.decode(errors="replace"))
+    print(f"\nSTRESS {'PASSED' if not fails else f'FAILED: {fails} failure(s)'}")
+    return 1 if fails else 0
+
+
 async def main(a):
     from bleak import BleakClient
+    if a.repro: return await repro(a)
+    if a.stress: return await stress(a)
     dev = await find(a.name, a.scan)
     if not dev: print("no device found"); return 2
     async with BleakClient(dev) as bc:
@@ -211,6 +352,8 @@ if __name__ == "__main__":
     ap.add_argument("--send", help="send one JSON body and print the reply")
     ap.add_argument("--listen", type=float, help="only print state pushes for N seconds")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--repro", action="store_true", help="reproduce the v1 0x11 bug: si, write, write, reconnect, write")
+    ap.add_argument("--stress", type=int, help="N rounds of rq=si + a small write on one connection")
     a = ap.parse_args()
     if a.selftest: selftest(); sys.exit(0)
     sys.exit(asyncio.run(main(a)))
