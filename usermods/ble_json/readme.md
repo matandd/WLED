@@ -151,3 +151,21 @@ and it may bounce (stop+start, rate-limited to 2 s) on a Wi-Fi mode change or AP
 periodically kick while GAP reports active (v4 did, every 10 s, and scans missed the device).
 `/json/info` → `u` reports `advertising` only when GAP is active; otherwise `idle`.
 `test/test_adv.cpp` covers the ready-policy, a false GAP query, and the "no periodic kick" bounce rules.
+
+## BLE name over JSON (v6)
+
+The advertised BLE name can be read and changed in the JSON state, over BLE and over serial JSON:
+
+- Read: `state.ble.name` is the effective advertised name (the custom name, or WLED's server description when none is set).
+  BLE: `{"rq":"state"}` or `{"rq":"si"}`. Serial: `{"v":true}` (serial only replies when the request asks for a state response).
+- Set: `{"ble":{"name":"Butterfly-Test"}}`. Saved to `/cfg.json` the same way the usermod settings page saves it
+  (`configNeedsWrite`, written by WLED's main loop), so it survives a reboot. The new name is applied to the scan
+  response right away, without a reboot; while a client is connected it shows up once advertising resumes.
+- `{"ble":{"name":""}}` clears the custom name and goes back to WLED's server description.
+- Rules: a JSON string of 1–29 bytes (the scan-response limit), valid UTF-8, not only spaces, no control characters,
+  no `"` and no `\`. A rejected name leaves the stored name unchanged. Over BLE the reply is `{"error":9,...}`;
+  over serial the log shows `[ble_json] name rejected (reason N)` and a requested state reply carries `"error":9`.
+  Reason codes: 2 not a string, 3 too long, 4 bad character / invalid UTF-8, 5 only spaces.
+
+The startup log now prints `coex_prefer_bt rc=0` (an `esp_err_t` return code, 0 = OK) instead of `coex_bt 0`.
+`tools/ble_json_client.py --scan-only [--scan N]` scans, prints name/RSSI/address and exits without connecting.

@@ -17,4 +17,8 @@ echo "######## advertising / boot policy (current logic, expected: PASSED) #####
 $CXX -std=c++17 -O1 -Wall -I .. test_adv.cpp -o /tmp/test_adv
 /tmp/test_adv
 echo
-echo "harness OK: bug reproduced on v2 logic, fixed on current logic, adv/boot policy passed"
+echo "######## BLE name validation (v6, expected: PASSED) ########"
+$CXX -std=c++17 -O1 -Wall -I .. test_name.cpp -o /tmp/test_name
+/tmp/test_name
+echo
+echo "harness OK: bug reproduced on v2 logic, fixed on current logic, adv/boot policy and name validation passed"

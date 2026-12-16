@@ -77,8 +77,29 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
   int msysTotal = 0, msysBase = 0;
   wifi_mode_t lastWifiMode = WIFI_MODE_MAX;  // not a real mode: first compare always looks like a change
   bool fastAdv = true;
+  bool nameRejected = false;          // v6: last {"ble":{"name":...}} failed validation
 
   const char* nameToAdvertise() { return advName[0] ? advName : serverDescription; }
+
+  // v6: {"ble":{"name":"..."}} over BLE or serial JSON. Returns true if the stored name changed.
+  // Persisted like the usermod settings page: set configNeedsWrite; WLED's loop() writes /cfg.json.
+  bool applyNameFromJson(JsonVariant v) {
+    const char* s = v.is<const char*>() ? v.as<const char*>() : nullptr;
+    BleJsonNameCheck chk = blejsonCheckName(s != nullptr, s, s ? strlen(s) : 0);
+    if (chk != BJN_OK && chk != BJN_DEFAULT) {
+      nameRejected = true;
+      errorFlag = ERR_JSON;
+      Serial.printf("[ble_json] name rejected (reason %d)\n", (int)chk);
+      return false;
+    }
+    nameRejected = false;
+    const char* want = chk == BJN_DEFAULT ? "" : s;
+    if (!strcmp(advName, want)) return false;
+    strlcpy(advName, want, sizeof(advName));
+    configNeedsWrite = true;
+    Serial.printf("[ble_json] name set to '%s'%s, saving cfg\n", nameToAdvertise(), advName[0] ? "" : " (default)");
+    return true;   // loop() sees currentAdvName != nameToAdvertise() and re-advertises without a reboot
+  }
 
   // ================= radio lifecycle =================
   void startBle() {
@@ -107,7 +128,7 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     msysTotal = os_msys_count(); msysBase = os_msys_num_free(); core.msysMinFree = msysBase; msysLowSince = 0; notConnAdvOffSince = 0;
     heapAfter = ESP.getFreeHeap();
     int coex = (int)esp_coex_preference_set(ESP_COEX_PREFER_BT);
-    Serial.printf("[ble_json] started as '%s', heap %u -> %u (BLE uses %d B), adv start %d, gap_active %d, coex_bt %d\n",
+    Serial.printf("[ble_json] started as '%s', heap %u -> %u (BLE uses %d B), adv start %d, gap_active %d, coex_prefer_bt rc=%d\n",
                   currentAdvName.c_str(), (unsigned)heapBefore, (unsigned)heapAfter,
                   (int)heapBefore - (int)heapAfter, (int)started, (int)gapAdvertising(), coex);
   }
@@ -283,12 +304,19 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     root.remove("rid"); root.remove("rq");
 
     bool verbose = false;
+    nameRejected = false;
     if (root.size() > 0) {
       // same path as HTTP POST /json/state: deserializeState() applies the change and itself calls
       // stateUpdated() when something changed, which in turn notifies WS clients and usermods.
       verbose = deserializeState(root, CALL_MODE_DIRECT_CHANGE);
     }
     if (!rq[0] && verbose) strcpy(rq, "state");
+
+    if (nameRejected) {   // invalid {"ble":{"name":...}}: report it instead of {"success":true}
+      nameRejected = false;
+      errorFlag = ERR_NONE;
+      releaseJSONBufferLock(); core.queueError(BJE_JSON, rid); return true;
+    }
 
     pDoc->clear();
     if (!rq[0]) {
@@ -378,12 +406,14 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     JsonObject b = root.createNestedObject(F("ble"));
     b["on"] = enabled;
     b[F("conn")] = core.conn.load() != BLE_HS_CONN_HANDLE_NONE;
+    b[FPSTR(_advName)] = nameToAdvertise();   // effective advertised name (custom, or WLED's server description)
   }
   void readFromJsonState(JsonObject& root) override {
     JsonObject b = root[F("ble")];
     if (b.isNull()) return;
     if (b["on"].is<bool>()) enabled = b["on"];
     else if (b["on"].is<const char*>() && b["on"].as<const char*>()[0] == 't') enabled = !enabled;
+    if (!b["name"].isNull()) applyNameFromJson(b["name"]);
   }
 
   void addToJsonInfo(JsonObject& root) override {

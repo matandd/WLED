@@ -7,6 +7,7 @@ macOS / Linux / Windows, Python 3.9+:
     ~/blejson-venv/bin/python ble_json_client.py --send '{"on":true,"bri":128}'
     ~/blejson-venv/bin/python ble_json_client.py --listen 60   # print state pushes only
     python3 ble_json_client.py --selftest                      # offline framing test, no BLE needed
+    ~/blejson-venv/bin/python ble_json_client.py --scan-only   # scan, list name/RSSI/address, exit (never connects)
     ~/blejson-venv/bin/python ble_json_client.py --repro       # si -> write -> write -> reconnect -> write (v1 bug)
     ~/blejson-venv/bin/python ble_json_client.py --stress 200  # 200 rounds of si + write, reports ATT errors
 
@@ -278,6 +279,27 @@ async def stress(a):
     return 1 if fails else 0
 
 
+async def scan_only(a):
+    """v6: scan for a.scan seconds, print every device seen, exit. Never connects.
+    Rows are marked '*' when the device advertises the ble_json service UUID or its name contains --name."""
+    from bleak import BleakScanner
+    want = (a.name or "").lower()
+    print(f"scan-only: scanning {a.scan:.0f}s (no connect)")
+    devs = await BleakScanner.discover(timeout=a.scan, return_adv=True)
+    rows = []
+    for d, adv in devs.values():
+        n = adv.local_name or d.name or ""
+        ours = SVC in [u.lower() for u in (adv.service_uuids or [])] or bool(want and want in n.lower())
+        rows.append((ours, n, adv.rssi, d.address))
+    rows.sort(key=lambda r: (not r[0], -(r[2] if r[2] is not None else -999)))
+    print(f"{'':1} {'name':32} {'rssi':>5}  address")
+    for ours, n, rssi, addr in rows:
+        print(f"{'*' if ours else ' '} {n!r:32} {rssi if rssi is not None else '?':>5}  {addr}")
+    hits = sum(1 for r in rows if r[0])
+    print(f"{len(rows)} device(s), {hits} matching the ble_json service or name~{a.name!r} (marked *)")
+    return 0 if hits else 1
+
+
 async def main(a):
     from bleak import BleakClient
     if a.repro: return await repro(a)
@@ -354,6 +376,8 @@ if __name__ == "__main__":
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--repro", action="store_true", help="reproduce the v1 0x11 bug: si, write, write, reconnect, write")
     ap.add_argument("--stress", type=int, help="N rounds of rq=si + a small write on one connection")
+    ap.add_argument("--scan-only", action="store_true", help="scan for --scan seconds, print name/RSSI/address, exit without connecting")
     a = ap.parse_args()
     if a.selftest: selftest(); sys.exit(0)
+    if a.scan_only: sys.exit(asyncio.run(scan_only(a)))
     sys.exit(asyncio.run(main(a)))

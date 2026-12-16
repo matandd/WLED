@@ -301,3 +301,58 @@ inline BleJsonAdvAction blejsonAdvWatch(bool connected, bool gapActive, uint32_t
   if (wantBounce && (lastBounce == 0 || now - lastBounce >= bounceMinMs)) return BleJsonAdvAction::Bounce;
   return BleJsonAdvAction::None;
 }
+
+// ---- v6: BLE advertised-name validation (used by readFromJsonState for {"ble":{"name":"..."}}) ----
+// The name goes in the scan response: 31 B - 1 (len) - 1 (AD type) = 29 B max. advName[] holds 29 chars + NUL.
+#ifndef BLEJSON_NAME_MAX
+#define BLEJSON_NAME_MAX 29
+#endif
+
+// Strict UTF-8 check (no overlong encodings, no surrogates, no code points above U+10FFFF).
+inline bool blejsonValidUtf8(const char* s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    uint8_t c = (uint8_t)s[i];
+    size_t len; uint32_t cp;
+    if (c < 0x80) { len = 1; cp = c; }
+    else if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+    else return false;
+    if (i + len > n) return false;
+    for (size_t k = 1; k < len; k++) {
+      uint8_t cc = (uint8_t)s[i + k];
+      if ((cc & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (cc & 0x3F);
+    }
+    if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000)) return false;
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    i += len;
+  }
+  return true;
+}
+
+enum BleJsonNameCheck : uint8_t {
+  BJN_OK = 0,          // usable as given
+  BJN_DEFAULT = 1,     // empty string: clear the custom name, advertise WLED's server description
+  BJN_NOT_STRING = 2,  // "name" was not a JSON string
+  BJN_TOO_LONG = 3,    // more than BLEJSON_NAME_MAX bytes
+  BJN_BAD_CHAR = 4,    // control character, DEL, quote, backslash, or invalid UTF-8
+  BJN_BLANK = 5        // only spaces
+};
+
+// isString: the JSON value is a string. s/n: its bytes (n catches an embedded NUL from \u0000).
+inline BleJsonNameCheck blejsonCheckName(bool isString, const char* s, size_t n) {
+  if (!isString || !s) return BJN_NOT_STRING;
+  if (n == 0) return BJN_DEFAULT;
+  if (n > BLEJSON_NAME_MAX) return BJN_TOO_LONG;
+  bool blank = true;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (c < 0x20 || c == 0x7F || c == '"' || c == '\\') return BJN_BAD_CHAR;
+    if (c != ' ') blank = false;
+  }
+  if (!blejsonValidUtf8(s, n)) return BJN_BAD_CHAR;
+  if (blank) return BJN_BLANK;
+  return BJN_OK;
+}
