@@ -217,7 +217,7 @@ void sendImprovInfoResponse() {
 
 #ifndef WLED_DISABLE_IMPROV_WIFISCAN
 void startImprovWifiScan() {
-  if (improvWifiScanRunning) return;
+  if (pendantWifiOff || improvWifiScanRunning) return;
   WiFi.scanNetworks(true);
   improvWifiScanRunning = true;
 }

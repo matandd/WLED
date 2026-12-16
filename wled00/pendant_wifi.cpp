@@ -1,4 +1,8 @@
 #include "wled.h"
+#include "pendant_wifi_policy.h"
+#if defined(ARDUINO_ARCH_ESP32) && defined(PENDANT_WIFI_BOOT_OFF)
+#include "esp_coexist.h"
+#endif
 
 // Butterfly pendant: Wi-Fi on/off toggle (saves ~90 mA: the AP/STA radio is the biggest load with LEDs dark).
 //  - State is kept in NVS (namespace "pendant", key "wifi_off"), outside LittleFS/cfg.json, so it survives
@@ -13,6 +17,18 @@ bool pendantWifiOff = false;
 
 static const char PW_NS[]  = "pendant";
 static const char PW_KEY[] = "wifi_off";
+
+#ifdef PENDANT_WIFI_BOOT_OFF
+static uint16_t s_autoOffMin = PENDANT_WIFI_AUTOFF_MIN_DEFAULT;
+static bool s_activityPulse = false;   // STA HTTP or WebSocket seen since the last policy sample
+static bool s_openApOnConnect = false; // user just turned Wi-Fi on: also open the AP
+static PendantWifiIdle s_idle;
+
+static void pendantCoex(bool wifiOff) {
+  esp_err_t rc = esp_coex_preference_set(wifiOff ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_BALANCE);
+  Serial.printf("[pendant] coex %s rc=%d\n", wifiOff ? "prefer_bt" : "balance", (int)rc);
+}
+#endif
 
 // one-shot LED feedback, drawn as an overlay so the running effect/preset/mode are never touched
 static uint32_t s_flashColor = 0;
@@ -29,6 +45,15 @@ static void pendantWifiSave(bool off)
 
 void pendantWifiBootInit()
 {
+#ifdef PENDANT_WIFI_BOOT_OFF
+  // blejson builds always boot with the radio off. A saved "Wi-Fi on" must not start the AP.
+  // The 2-5 s button hold, or {"wifi":{"on":true}}, turns it on after boot.
+  pendantWifiOff = true;
+  pendantWifiSave(true);
+  s_idle = PendantWifiIdle();
+  Serial.printf("[pendant] boot Wi-Fi off (auto-off %u min, 0 = never)\n", (unsigned)s_autoOffMin);
+  return;
+#endif
   Preferences p;
   bool off = false;
   if (p.begin(PW_NS, false)) { off = p.getBool(PW_KEY, false); p.end(); }
@@ -82,6 +107,12 @@ static void pendantRadioDown()
 
 void pendantWifiSet(bool off)
 {
+  if (off == pendantWifiOff) return;
+#ifdef PENDANT_WIFI_BOOT_OFF
+  s_idle = PendantWifiIdle();
+  s_activityPulse = false;
+  pendantCoex(off);   // prefer BT before the radio drops; balance before it comes up
+#endif
   if (off) {
     pendantWifiOff = true;
     pendantWifiSave(true);
@@ -89,14 +120,49 @@ void pendantWifiSet(bool off)
   } else {
     pendantWifiOff = false;
     pendantWifiSave(false);
-    // same sequence as WLED::setup(): start STA + scan, then let handleConnection() do the normal
-    // connect / AP-fallback logic according to the user's WiFi settings.
+#ifdef PENDANT_WIFI_BOOT_OFF
+    s_openApOnConnect = true;   // initConnection() opens Butterfly-WLED AP as well as STA
+#endif
+    // STA scan plus a forced reconnect. handleConnection() calls initConnection().
     WiFi.mode(WIFI_STA);
     findWiFi(true);
     forceReconnect = true;
     lastReconnectAttempt = 0;
   }
 }
+
+#ifdef PENDANT_WIFI_BOOT_OFF
+void pendantWifiNoteActivity() { s_activityPulse = true; }
+
+void pendantWifiSetAutoOffMin(uint16_t minutes) { s_autoOffMin = minutes; }
+
+bool pendantWifiOpenApOnConnect()
+{
+  if (!s_openApOnConnect) return false;
+  s_openApOnConnect = false;
+  return true;
+}
+
+void pendantWifiPolicyLoop()
+{
+  unsigned stac = 0;
+  if (!pendantWifiOff && apActive) {
+    wifi_sta_list_t stationList;
+    if (esp_wifi_ap_get_sta_list(&stationList) == ESP_OK) stac = stationList.num;
+  }
+  bool client = stac > 0 || s_activityPulse;
+  s_activityPulse = false;
+  if (!pendantWifiIdleTick(!pendantWifiOff, client, millis(), s_idle, pendantWifiAutoOffMs(s_autoOffMin))) return;
+  Serial.printf("[pendant] Wi-Fi off: no AP station and no HTTP/WS for %u min\n", (unsigned)s_autoOffMin);
+  pendantWifiSet(true);
+  pendantWifiFeedback();
+}
+#else
+void pendantWifiNoteActivity() {}
+void pendantWifiSetAutoOffMin(uint16_t) {}
+bool pendantWifiOpenApOnConnect() { return false; }
+void pendantWifiPolicyLoop() {}
+#endif
 
 void pendantFlash(uint32_t color, uint16_t ms)
 {
@@ -137,4 +203,8 @@ void pendantFlash(uint32_t, uint16_t) {}
 void pendantWifiFeedback() {}
 void pendantFlashLoop() {}
 void pendantFlashOverlay() {}
+void pendantWifiNoteActivity() {}
+void pendantWifiSetAutoOffMin(uint16_t) {}
+bool pendantWifiOpenApOnConnect() { return false; }
+void pendantWifiPolicyLoop() {}
 #endif

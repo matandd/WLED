@@ -316,6 +316,10 @@ void pendantFlash(uint32_t color, uint16_t ms);
 void pendantWifiFeedback();             // blue = on, amber = off
 void pendantFlashLoop();
 void pendantFlashOverlay();
+void pendantWifiNoteActivity();         // STA HTTP or WebSocket request; resets the idle auto-off timer
+void pendantWifiSetAutoOffMin(uint16_t minutes); // 0 = never auto-off
+bool pendantWifiOpenApOnConnect();      // one-shot: user just turned Wi-Fi on, also open the AP
+void pendantWifiPolicyLoop();
 bool isWiFiConfigured();
 void installIPv6RABlocker();
 void WiFiEvent(WiFiEvent_t event);

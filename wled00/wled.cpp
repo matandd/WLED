@@ -62,6 +62,7 @@ void WLED::loop()
   handleIR();        // 2nd call to function needed for ESP32 to return valid results -- should be good for ESP8266, too
   #endif
   handleConnection();
+  pendantWifiPolicyLoop();
   #ifdef WLED_ENABLE_ADALIGHT
   handleSerial();
   #endif
@@ -694,6 +695,7 @@ void WLED::initAP(bool resetAP)
 
 void WLED::initConnection()
 {
+  if (pendantWifiOff) return; // pendant radio is off; do not let reconnect, ESP-NOW or AP fallback start it
   DEBUG_PRINTF_P(PSTR("initConnection() called @ %lus.\n"), millis()/1000);
   #ifdef WLED_ENABLE_WEBSOCKETS
   ws.onEvent(wsEvent);
@@ -748,6 +750,8 @@ void WLED::initConnection()
       WiFi.mode(WIFI_STA);
     }
   }
+  // blejson builds: the button or {"wifi":{"on":true}} asked for the AP as well as STA
+  if (pendantWifiOpenApOnConnect() && !apActive) initAP();
 
   if (WLED_WIFI_CONFIGURED) {
     showWelcomePage = false;

@@ -554,12 +554,16 @@ bool deserializeState(JsonObject root, byte callMode, byte presetId)
 
   JsonObject wifi = root[F("wifi")];
   if (!wifi.isNull()) {
+    if (wifi.containsKey(F("on"))) pendantWifiSet(!getBoolVal(wifi[F("on")], !pendantWifiOff));
+    // Do not let "ap":true start the radio again after {"wifi":{"on":false}}.
+    if (!pendantWifiOff) {
     bool apMode = getBoolVal(wifi[F("ap")], apActive);
     if (!apActive && apMode) WLED::instance().initAP();  // start AP mode immediately
     else if (apActive && !apMode) { // stop AP mode immediately
       dnsServer.stop();
       WiFi.softAPdisconnect(true);
       apActive = false;
+    }
     }
     //bool restart = wifi[F("restart")] | false;
     //if (restart) forceReconnect = true;
@@ -810,6 +814,7 @@ void serializeInfo(JsonObject root)
   }
 
   JsonObject wifi_info = root.createNestedObject(F("wifi"));
+  wifi_info[F("on")] = !pendantWifiOff;
   wifi_info[F("bssid")] = WiFi.BSSIDstr();
   int qrssi = WiFi.RSSI();
   wifi_info[F("rssi")] = qrssi;
@@ -1309,6 +1314,7 @@ class LockedJsonResponse: public AsyncJsonResponse {
 
 void serveJson(AsyncWebServerRequest* request)
 {
+  pendantWifiNoteActivity();
   enum class json_target {
     all, state, info, state_info, nodes, effects, palettes, networks, config, pins
   };

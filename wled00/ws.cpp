@@ -22,6 +22,7 @@ static unsigned long wsLastLiveTime = 0;
 
 void wsEvent(AsyncWebSocket * server, AsyncWebSocketClient * client, AwsEventType type, void * arg, uint8_t *data, size_t len)
 {
+  if (type == WS_EVT_CONNECT || type == WS_EVT_DATA) pendantWifiNoteActivity();
   if(type == WS_EVT_CONNECT){
     //client connected
     DEBUG_PRINTLN(F("WS client connected."));

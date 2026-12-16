@@ -9,6 +9,7 @@
 
 #include "wled.h"
 #include "settings_args.h"
+#include "pendant_wifi_policy.h"
 #include <NimBLEDevice.h>
 #include <atomic>
 #include "freertos/semphr.h"
@@ -75,6 +76,7 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
   // ---- configuration ----
   bool enabled = BLEJSON_DEFAULT_ENABLED;
   char advName[30] = "";              // empty: use serverDescription
+  uint16_t wifiOffMin = PENDANT_WIFI_AUTOFF_MIN_DEFAULT;
 
   // ---- radio state (main task) ----
   bool running = false;
@@ -143,7 +145,7 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     running = true;
     msysTotal = os_msys_count(); msysBase = os_msys_num_free(); core.msysMinFree = msysBase; msysLowSince = 0; notConnAdvOffSince = 0;
     heapAfter = ESP.getFreeHeap();
-    int coex = (int)esp_coex_preference_set(ESP_COEX_PREFER_BT);
+    int coex = (int)esp_coex_preference_set(pendantWifiOff ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_BALANCE);
     Serial.printf("[ble_json] started as '%s', heap %u -> %u (BLE uses %d B), adv start %d, gap_active %d, coex_prefer_bt rc=%d\n",
                   currentAdvName.c_str(), (unsigned)heapBefore, (unsigned)heapAfter,
                   (int)heapBefore - (int)heapAfter, (int)started, (int)gapAdvertising(), coex);
@@ -408,7 +410,7 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     Serial.printf("[ble_json] http %s %s -> op %u st %d\n", method.c_str(), route.path[0] ? route.path : target.c_str(),
                   (unsigned)route.op, route.status);
     if (route.op == BJH_DENY) {
-      const char* msg = route.status == 403 ? "Not available over Bluetooth." :
+      const char* msg = route.status == 403 ? "Not available over Bluetooth. Send {\"wifi\":{\"on\":true}} to turn Wi-Fi on for OTA, the file editor, uploads and live preview." :
                         route.status == 400 ? "Use an rq value for /json documents." : "Not available.";
       queueTunnelText(rid, route.status ? route.status : 400, "text/plain", msg);
       return true;
@@ -490,7 +492,8 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
       fastAdv = false;
       configureAdvertising(false);
       if (!connected) { advBounces++; bounceAdvertising("slow interval"); }
-      esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+      // Wi-Fi off keeps Bluetooth preferred. Wi-Fi on shares the radio.
+      esp_coex_preference_set(pendantWifiOff ? ESP_COEX_PREFER_BT : ESP_COEX_PREFER_BALANCE);
     }
 
     // idle (nothing queued, nothing sent for a while) yet blocks are not back in the pool: they leaked
@@ -687,6 +690,11 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     JsonObject top = root.createNestedObject(FPSTR(_name));
     top[FPSTR(_enabled)] = enabled;
     top[FPSTR(_advName)] = advName;
+    top[F("wifiAutoOffMin")] = wifiOffMin;
+  }
+
+  void appendConfigData() override {
+    oappend(F("addInfo('BLE JSON:wifiAutoOffMin',1,'Minutes with no AP station and no HTTP/WS before Wi-Fi turns off. 0 = stay on.');"));
   }
 
   bool readFromConfig(JsonObject& root) override {
@@ -696,6 +704,8 @@ class BleJsonUsermod : public Usermod, public NimBLEServerCallbacks, public NimB
     const char* n = top[FPSTR(_advName)] | "";
     strlcpy(advName, n, sizeof(advName));
     complete &= !top[FPSTR(_advName)].isNull();
+    complete &= getJsonValue(top[F("wifiAutoOffMin")], wifiOffMin, (uint16_t)PENDANT_WIFI_AUTOFF_MIN_DEFAULT);
+    pendantWifiSetAutoOffMin(wifiOffMin);
     // runs during boot before Wi-Fi starts, so the modem-sleep override is in place before WiFi.setSleep()
     if (enabled) noWifiSleep = false;
     return complete;

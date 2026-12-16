@@ -240,3 +240,21 @@ The advertised BLE name can be read and changed in the JSON state, over BLE and 
 
 The startup log now prints `coex_prefer_bt rc=0` (an `esp_err_t` return code, 0 = OK) instead of `coex_bt 0`.
 `tools/ble_json_client.py --scan-only [--scan N]` scans, prints name/RSSI/address and exits without connecting.
+
+## Wi-Fi radio policy (butterfly_c3_blejson and _trim)
+
+These two builds define `PENDANT_WIFI_BOOT_OFF`. Other builds, including `butterfly_c3` without BLE, keep the older NVS on/off memory.
+
+- **Boot:** the radio is fully off (`WiFi.mode(WIFI_OFF)`). No AP, no STA, no ESP-NOW, no reconnect loop. BLE advertising and this JSON service still start. A saved "Wi-Fi on" is ignored, and holding the button while powering up does not force Wi-Fi on.
+- **On:** a 2–5 s button hold (release before the 5 s firmware switch), or `{"wifi":{"on":true}}` over BLE or serial. That opens the `Butterfly-WLED` AP and, if a STA network is configured, also starts that connection. `info.wifi.on` is `true`. Coexistence switches to `ESP_COEX_PREFER_BALANCE`.
+- **Off:** the same button hold, `{"wifi":{"on":false}}`, or the idle timer. Coexistence returns to `ESP_COEX_PREFER_BT`. A connected BLE client is not disconnected; advertising is not bounced while a client is connected.
+- **Auto-off:** default 10 minutes, usermod setting `BLE JSON` → `wifiAutoOffMin` (0 = never). A minute counts as idle only when **both** are true the whole time: no station is associated to the AP, and this device has seen no HTTP request and no WebSocket connect/data (STA-side; a WebSocket `p` ping counts). Either one resets the window. Being associated to a home router with nobody talking HTTP or WebSocket does **not** count as a client.
+- **Wi-Fi-only routes** (`/update`, `/edit`, `/upload`, `/liveview`) still answer `st` 403. The text says to send `{"wifi":{"on":true}}`.
+- `handleConnection()`, `initAP()` and `initConnection()` return immediately while the radio is off, so AP fallback, ESP-NOW and Improv scans cannot start it.
+
+Hands-on, with a USB serial log:
+
+1. Boot and confirm `[pendant] boot Wi-Fi off` and that a phone does not see the `Butterfly-WLED` AP. BLE still advertises. Current should drop by roughly the AP's ~90 mA versus Wi-Fi left on.
+2. Hold the button 2–5 s (release before 5 s). The AP appears, the flash is blue, and the log shows `coex balance`. Press again: AP gone, amber flash, `coex prefer_bt`, and the BLE link stays up.
+3. Turn Wi-Fi on and leave it with no phone on the AP and no page/WebSocket open. After 10 minutes the log says `Wi-Fi off: no AP station and no HTTP/WS` and the AP disappears. Open the web UI once during that window and the 10 minutes start over.
+4. With Wi-Fi off, `{"wifi":{"on":true}}` over BLE. `{"rq":"info"}` then shows `"wifi":{"on":true,...}`. A tunnel `GET /update` while Wi-Fi is off returns 403 and the hint above.
