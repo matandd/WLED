@@ -21,4 +21,8 @@ echo "######## BLE name validation (v6, expected: PASSED) ########"
 $CXX -std=c++17 -O1 -Wall -I .. test_name.cpp -o /tmp/test_name
 /tmp/test_name
 echo
-echo "harness OK: bug reproduced on v2 logic, fixed on current logic, adv/boot policy and name validation passed"
+echo "######## app transport (protocol v2, expected: PASSED) ########"
+$CXX -std=c++17 -O1 -Wall -I .. test_app.cpp -o /tmp/test_app
+/tmp/test_app
+echo
+echo "harness OK: bug reproduced on v2 logic, fixed on current logic, adv/boot policy, name validation and app transport passed"

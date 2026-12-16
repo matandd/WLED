@@ -282,6 +282,8 @@ void handleRemote();
 
 //set.cpp
 bool isAsterisksOnly(const char* str, byte maxLen);
+class SettingsArgSource;
+void handleSettingsSet(SettingsArgSource *request, byte subPage);
 void handleSettingsSet(AsyncWebServerRequest *request, byte subPage);
 bool handleSet(AsyncWebServerRequest *request, const String& req, bool apply=true);
 

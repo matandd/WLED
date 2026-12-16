@@ -31,7 +31,7 @@ Advertising: flags + the 128-bit service UUID in the advertisement, complete loc
 The name is the usermod's `name` setting, or WLED's server description (`Butterfly-WLED`) when that's empty,
 and it changes live. Interval 200–300 ms. Peripheral only, one connection, advertising restarts on disconnect. No pairing.
 
-INFO example: `{"pv":1,"name":"Butterfly-WLED","ver":"16.0.1","leds":128,"mac":"a1b2c3d4e5f6","maxrx":8192,"maxtx":16384}`
+INFO example (protocol v2): `{"pv":2,"name":"Butterfly-WLED","ver":"16.0.1","leds":128,"mac":"a1b2c3d4e5f6","maxrx":8192,"maxtx":16384,"feat":["http","si-push","fxdata","palx","nodes","cfg","pins","net"]}`
 
 ## Framing (both directions)
 
@@ -70,9 +70,14 @@ BLE-only keys are stripped before WLED sees the body:
 | `{"rq":"eff","rid":"e"}` | `{"effects":[...],"rid":"e"}` |
 | `{"ble":{"on":false}}` | turns BLE off at runtime (not saved). `"on":"t"` toggles |
 
-State pushes `{"state":{...}}` (no `rid`) go out on TX whenever WLED's state changes from any source: BLE, web UI,
+State pushes (no `rid`) go out on TX whenever WLED's state changes from any source: BLE, web UI,
 button, presets, playlists. Bursts are merged: sent 60 ms after the last change, or at most 250 ms after the first.
-A push also goes out right after the client subscribes.
+A push also goes out right after the client subscribes. From protocol v2 a push is the same object the WebSocket
+broadcasts:
+
+```json
+{"state":{...},"info":{...}}
+```
 
 Errors: `{"error":<code>[,"rid":"..."]}`
 
@@ -87,9 +92,74 @@ Errors: `{"error":<code>[,"rid":"..."]}`
 | 43 | message not finished within 3 s |
 | 44 | reply would exceed 16 KB |
 
-## Not exposed
+## App transport (protocol v2)
 
-Not exposed on purpose: `/json/cfg`, Wi-Fi credentials and other settings, presets.json file access, OTA, reboot.
+`pv` in INFO is 2. `feat` lists what this build adds on top of the v1 requests above. One request at a time
+still applies. `rid` is echoed on object replies. A bare JSON array (`fxdata`) cannot carry `rid`; match it
+as the reply to the one request in flight.
+
+### JSON reads
+
+These are the documents the web UI fetches. Object replies include `rid` when the request sent one.
+`eff` and `pal` stay wrapped, which is **not** the bare array HTTP returns; the app unwraps `.effects` and
+`.palettes`. Everything else matches the HTTP body.
+
+| Request | Reply |
+|---|---|
+| `{"rq":"fxdata","rid":7}` | `["mode data after @", ...]` (same bytes as `GET /json/fxdata`) |
+| `{"rq":"palx","page":3,"rid":8}` | `{"m":8,"p":{"0":[...], ...},"rid":"8"}` |
+| `{"rq":"nodes","rid":9}` | `{"nodes":[...],"rid":"9"}` |
+| `{"rq":"cfg","rid":10}` | the `GET /json/cfg` object. Passwords are not in it (lengths only), same as HTTP, and this read is not PIN-gated |
+| `{"rq":"pins","rid":11}` | `{"pins":[...],"rid":"11"}` |
+| `{"rq":"net","rid":12}` | `{"networks":[...],"rid":"12"}`. An empty list means a scan was just started; ask again |
+| `{"rq":"si"}` | `{"state":{...},"info":{...}}` |
+
+`{"lv":true}` does nothing over BLE. Live preview is handled only by the WebSocket server.
+
+### Tunnel
+
+`{"rq":"http","rid":10,"m":"GET","p":"/presets.json"}`
+
+`m` is `GET` or `POST`. `p` is the path and optional query. `b` is the form body for a settings save
+(`application/x-www-form-urlencoded`).
+
+| Request | What it does |
+|---|---|
+| `GET /presets.json`, `/cfg.json`, `/holidays.json`, `/skin.css`, other files | file bytes. Paths containing `..` or `sec` (so `/wsec.json`) are rejected |
+| `GET /settings/s.js?p=N` | the script `serveSettingsJS` would send, including `function GetV(){...}`. `p` above 0 needs the settings PIN when one is set |
+| `POST /settings/wifi`, `leds`, `ui`, `sync`, `time`, `sec`, `um`, `2D` | `handleSettingsSet()` with the form fields. Same PIN rule as Wi-Fi. No subnet check (there is no client IP) |
+| `GET /settings/lock` | locks settings when a PIN is set |
+| `GET /reset` | sets `doReboot` |
+
+Reply when the body fits in one message:
+
+```json
+{"rid":"10","st":200,"ct":"application/json","b":"{...file or html...}"}
+```
+
+When `b` would make the message larger than `maxtx` (16384), the body is split into base64 pages of about 12 KB.
+Concatenate the decoded pages:
+
+```json
+{"rid":"10","st":200,"ct":"application/json","off":0,"more":true,"b64":"..."}
+{"rid":"10","st":200,"ct":"application/json","off":12153,"more":false,"b64":"..."}
+```
+
+`st` is the HTTP status: 200, 401 (wrong or missing PIN), 403 (Wi-Fi only), 404, 405, 413, 501.
+A settings save's `b` is a small HTML message page (`text/html`) with the same heading the Wi-Fi UI shows.
+OTA (`/update`), the file editor (`/edit`), live preview (`/liveview`) and uploads (`/upload`) answer 403.
+They stay on Wi-Fi.
+
+Oversized JSON `rq` replies (not the tunnel) use this same paged envelope. The decoded pages are the JSON
+text the single reply would have been.
+
+### Settings PIN
+
+There is no BLE pairing and no extra BLE PIN. If WLED's settings PIN is set, `s.js` with `p > 0` and
+settings saves use the same `correctPIN` flag as Wi-Fi, including the 3 s retry cooldown. Unlock with
+`POST /settings/leds` (or whichever page was locked) and `b` set to `PIN=1234`. A correct PIN returns
+`st` 200 and a "PIN accepted" message page; Wi-Fi instead returns the settings HTML, which the app
+already has bundled. `GET /json/cfg` on Wi-Fi is not PIN-gated, and neither is `rq` `cfg`.
 
 ## Config (cfg.json → usermod settings page)
 
@@ -129,8 +199,9 @@ shows "BLE JSON" and "BLE heap use" in `/json/info` → `u` (the Info page).
 `ble_json_core.h` holds the protocol state machine (RX reassembly, hand-off to the main task, TX chunking, push
 coalescing) with no NimBLE or WLED dependency. `ble_json.cpp` wires it to NimBLE and WLED's JSON functions.
 `test/run_tests.sh` compiles the core natively with a mock link and mock WLED handler and replays the board-test
-sequence (si, writes, framing errors, push, disconnect/reconnect). `test/v2/ble_json_core.h` is the v2 logic and
-must fail the test; the current header must pass. Needs a C++17 compiler (`CXX="python3 -m ziglang c++"` works).
+sequence (si, writes, framing errors, push, disconnect/reconnect). `test/v2/ble_json_core.h` is the old RX state
+machine and must fail that test; the current header must pass. `test/test_app.cpp` checks the app-transport
+routes, form decoding and paged replies. Needs a C++17 compiler (`CXX="python3 -m ziglang c++"` works).
 
 ## Boot and advertising
 

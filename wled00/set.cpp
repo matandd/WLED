@@ -1,11 +1,37 @@
 #include "wled.h"
+#include "settings_args.h"
 
 /*
  * Receives client input
  */
 
+namespace {
+// Forwards hasArg/arg/args so handleSettingsSet does not depend on AsyncWebServerRequest.
+class RequestArgs : public SettingsArgSource {
+  AsyncWebServerRequest* _r;
+ public:
+  explicit RequestArgs(AsyncWebServerRequest* r) : _r(r) {}
+  bool hasArg(const String& name) const override { return _r->hasArg(name.c_str()); }
+  bool hasArg(const __FlashStringHelper* name) const override { return _r->hasArg(name); }
+  const String& arg(const String& name) const override { return _r->arg(name); }
+  const String& arg(const __FlashStringHelper* name) const override { return _r->arg(name); }
+  const String& arg(size_t i) const override { return _r->arg(i); }
+  String argName(size_t i) const override { return _r->argName(i); }
+  size_t args() const override { return _r->args(); }
+  void deferResponse() override { _r->deferResponse(); }
+  void onMessage(uint16_t code, const String& head, const String& sub, byte option) override {
+    serveMessage(_r, code, head, sub, option);
+  }
+};
+}
+
+void handleSettingsSet(AsyncWebServerRequest *request, byte subPage) {
+  RequestArgs args(request);
+  handleSettingsSet(&args, subPage);
+}
+
 //called upon POST settings form submit
-void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
+void handleSettingsSet(SettingsArgSource *request, byte subPage)
 {
   if (subPage == SUBPAGE_PINREQ)
   {
@@ -628,7 +654,7 @@ void handleSettingsSet(AsyncWebServerRequest *request, byte subPage)
     if (request->hasArg(F("RS"))) //complete factory reset
     {
       WLED_FS.format();
-      serveMessage(request, 200, F("All Settings erased."), F("Connect to WLED-AP to setup again"),255);
+      request->onMessage(200, F("All Settings erased."), F("Connect to WLED-AP to setup again"), 255);
       doReboot = true; // may reboot immediately on dual-core system (race condition) which is desireable in this case
     }
 

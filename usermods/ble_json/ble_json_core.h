@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #ifndef BLEJSON_MAX_RX
 #define BLEJSON_MAX_RX 8192
@@ -79,6 +80,7 @@ struct BleJsonCore {
 
   // ---- TX / push: main task only ----
   std::string tx;                     // framed message currently being sent
+  std::vector<std::string> txPend;    // further complete JSON messages, sent after tx (paged replies)
   size_t txOff = 0;
   uint8_t txSeq = 0;
   bool stateDirty = false;
@@ -132,7 +134,7 @@ struct BleJsonCore {
 
   // ================= main-task side =================
   // changeFlag is deliberately kept: onSubscribe may have raised it after the connect that raised linkReset
-  void dropTx() { tx.clear(); txOff = 0; txSeq = 0; stateDirty = false; }
+  void dropTx() { tx.clear(); txOff = 0; txSeq = 0; txPend.clear(); stateDirty = false; }
 
   // main task, once per loop pass
   void consumeLinkReset() { if (linkReset.exchange(false)) dropTx(); }
@@ -160,7 +162,16 @@ struct BleJsonCore {
     return true;
   }
 
+  // Queue a message to send after the one in flight. Used for paged replies.
+  bool queueTxLater(const char* body, size_t len) {
+    if (len == 0 || len > BLEJSON_MAX_TX) return false;
+    if (tx.empty() && txPend.empty()) return queueTx(body, len);
+    txPend.emplace_back(body, len);
+    return true;
+  }
+
   void queueError(uint8_t code, const char* rid) {
+    txPend.clear();
     char b[96];
     int n = rid && *rid ? snprintf(b, sizeof(b), "{\"error\":%u,\"rid\":\"%.32s\"}", code, rid)
                         : snprintf(b, sizeof(b), "{\"error\":%u}", code);
@@ -171,9 +182,15 @@ struct BleJsonCore {
   // msysFree() -> int. Each chunk = header byte + payload (START chunk: 2-byte length is at tx[0..1]).
   template <class Notify, class MsysFree>
   void pump(uint32_t now, Notify&& notify, MsysFree&& msysFree) {
-    if (tx.empty()) return;
+    if (tx.empty()) {
+      if (txPend.empty()) return;
+      std::string next;
+      next.swap(txPend.front());
+      txPend.erase(txPend.begin());
+      if (!queueTx(next.data(), next.size())) { txPend.clear(); return; }
+    }
     uint16_t c = conn.load();
-    if (c == BLEJSON_NO_CONN || !subscribed) { tx.clear(); txOff = 0; return; }
+    if (c == BLEJSON_NO_CONN || !subscribed) { tx.clear(); txOff = 0; txPend.clear(); return; }
     size_t room = (size_t)mtu.load() - 3 - 1;    // ATT notify payload minus our header byte
     if (room > BLEJSON_NOTIFY_MAX - 1) room = BLEJSON_NOTIFY_MAX - 1;
     uint8_t chunk[BLEJSON_NOTIFY_MAX];
@@ -189,8 +206,15 @@ struct BleJsonCore {
       notifyOk++;
       lastTxActivity = now;
       txOff += n; txSeq++;
+      if (txOff >= tx.size()) {
+        tx.clear(); txOff = 0;
+        if (txPend.empty()) break;
+        std::string next;
+        next.swap(txPend.front());
+        txPend.erase(txPend.begin());
+        if (!queueTx(next.data(), next.size())) { txPend.clear(); break; }
+      }
     }
-    if (txOff >= tx.size()) { tx.clear(); txOff = 0; }
   }
 
   // One main-loop pass of the protocol engine (call after consumeLinkReset()).
@@ -355,4 +379,245 @@ inline BleJsonNameCheck blejsonCheckName(bool isString, const char* s, size_t n)
   if (!blejsonValidUtf8(s, n)) return BJN_BAD_CHAR;
   if (blank) return BJN_BLANK;
   return BJN_OK;
+}
+
+// ---- protocol v2: tunnel routing, form bodies, and paged replies (host-testable) ----
+// Subpage numbers match wled00/const.h SUBPAGE_*.
+enum BleJsonHttpOp : uint8_t {
+  BJH_DENY = 0,
+  BJH_FILE = 1,       // GET a filesystem file
+  BJH_SJS = 2,        // GET /settings/s.js?p=N
+  BJH_SETTINGS = 3,   // POST /settings/...
+  BJH_RESET = 4,      // GET /reset
+  BJH_LOCK = 5        // GET /settings/lock
+};
+
+struct BleJsonRoute {
+  BleJsonHttpOp op = BJH_DENY;
+  int subPage = 0;
+  int jsPage = 0;
+  int status = 400;                 // HTTP status when op is BJH_DENY, otherwise 0
+  char path[80] = "";
+};
+
+inline int blejsonHexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Decode %XX and turn '+' into space. Returns false on a truncated or non-hex escape.
+inline bool blejsonUrlDecode(const char* in, size_t n, std::string& out) {
+  out.clear();
+  out.reserve(n);
+  for (size_t i = 0; i < n; i++) {
+    char c = in[i];
+    if (c == '+') { out.push_back(' '); continue; }
+    if (c == '%') {
+      if (i + 2 >= n) return false;
+      int hi = blejsonHexVal(in[i + 1]), lo = blejsonHexVal(in[i + 2]);
+      if (hi < 0 || lo < 0) return false;
+      out.push_back(char((hi << 4) | lo));
+      i += 2;
+      continue;
+    }
+    out.push_back(c);
+  }
+  return true;
+}
+
+inline bool blejsonPathUnsafe(const std::string& path) {
+  if (path.empty() || path[0] != '/' || path.size() >= 80) return true;
+  if (path.find('\\') != std::string::npos) return true;
+  if (path.find("..") != std::string::npos) return true;
+  if (path.find('\0') != std::string::npos) return true;
+  if (path.find('"') != std::string::npos || path.find('<') != std::string::npos || path.find('>') != std::string::npos) return true;
+  for (unsigned char c : path) if (c < 0x20 || c == 0x7F) return true;
+  return false;
+}
+
+// Settings path to a subpage, or -1 when the path is not under /settings.
+inline int blejsonSettingsSubpage(const char* path) {
+  if (!path || !strstr(path, "sett")) return -1;
+  if (strstr(path, ".js")) return 254;
+  if (strstr(path, ".css")) return 253;
+  if (strstr(path, "wifi")) return 1;
+  if (strstr(path, "leds")) return 2;
+  if (strstr(path, "ui")) return 3;
+  if (strstr(path, "sync")) return 4;
+  if (strstr(path, "time")) return 5;
+  if (strstr(path, "sec")) return 6;
+  if (strstr(path, "dmx")) return 7;
+  if (strstr(path, "um")) return 8;
+  if (strstr(path, "2D")) return 10;
+  if (strstr(path, "pins")) return 11;
+  if (strstr(path, "lock")) return 251;
+  return 0;
+}
+
+inline bool blejsonWifiOnlyPath(const char* path) {
+  return !strncmp(path, "/update", 7) || !strncmp(path, "/edit", 5) || !strncmp(path, "/liveview", 9)
+      || !strncmp(path, "/upload", 7) || !strncmp(path, "/json/live", 10);
+}
+
+// method is "GET" or "POST". pathWithQuery may include "?...".
+// Wi-Fi-only routes (OTA, file editor, live preview, uploads) are BJH_DENY status 403.
+inline bool blejsonClassifyHttp(const char* method, const char* pathWithQuery, BleJsonRoute& out) {
+  out = BleJsonRoute();
+  if (!method || !pathWithQuery) { out.status = 400; return true; }
+  bool isGet = !strcmp(method, "GET");
+  bool isPost = !strcmp(method, "POST");
+  if (!isGet && !isPost) { out.status = 405; return true; }
+  const char* qmark = strchr(pathWithQuery, '?');
+  size_t plen = qmark ? (size_t)(qmark - pathWithQuery) : strlen(pathWithQuery);
+  const char* query = qmark ? qmark + 1 : "";
+  std::string path;
+  if (!blejsonUrlDecode(pathWithQuery, plen, path) || blejsonPathUnsafe(path)) { out.status = 400; return true; }
+  memcpy(out.path, path.c_str(), path.size() + 1);
+  if (!strncmp(out.path, "/json", 5) && strcmp(out.path, "/json") != 0 && strncmp(out.path, "/json/", 6) == 0) {
+    out.status = 400; return true;   // JSON documents are rq values, not the tunnel
+  }
+  if (blejsonWifiOnlyPath(out.path)) { out.status = 403; return true; }
+  if (isGet && !strcmp(out.path, "/reset")) { out.op = BJH_RESET; out.status = 200; return true; }
+  int sub = blejsonSettingsSubpage(out.path);
+  if (sub >= 0) {
+    if (isGet && sub == 254) {
+      out.op = BJH_SJS; out.jsPage = 0; out.status = 200;
+      const char* p = query;
+      while (*p) {
+        if ((p[0] == 'p') && p[1] == '=') { out.jsPage = atoi(p + 2); break; }
+        const char* amp = strchr(p, '&');
+        if (!amp) break;
+        p = amp + 1;
+      }
+      return true;
+    }
+    if (isGet && sub == 251) { out.op = BJH_LOCK; out.status = 200; return true; }
+    if (isPost && sub >= 1 && sub <= 11 && sub != 9) { out.op = BJH_SETTINGS; out.subPage = sub; out.status = 200; return true; }
+    out.status = 404; return true;
+  }
+  if (isGet) {
+    if (strstr(out.path, "sec")) { out.status = 403; return true; }  // same refusal as handleFileRead (wsec.json)
+    out.op = BJH_FILE; out.status = 200; return true;
+  }
+  out.status = 405; return true;
+}
+
+// application/x-www-form-urlencoded. Duplicate names stay in order. false = bad % escape.
+inline bool blejsonParseForm(const char* in, size_t n, std::vector<std::pair<std::string, std::string>>& fields) {
+  fields.clear();
+  if (!in || n == 0) return true;
+  size_t i = 0;
+  while (i < n) {
+    size_t amp = i;
+    while (amp < n && in[amp] != '&') amp++;
+    size_t eq = i;
+    while (eq < amp && in[eq] != '=') eq++;
+    std::string key, val;
+    if (!blejsonUrlDecode(in + i, eq - i, key)) return false;
+    if (eq < amp) {
+      if (!blejsonUrlDecode(in + eq + 1, amp - eq - 1, val)) return false;
+    }
+    if (!key.empty()) fields.emplace_back(std::move(key), std::move(val));
+    i = amp + 1;
+    if (amp >= n) break;
+  }
+  return true;
+}
+
+inline void blejsonAppendJsonString(std::string& out, const char* s, size_t n) {
+  static const char* hex = "0123456789abcdef";
+  out.push_back('"');
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char b[8];
+          snprintf(b, sizeof(b), "\\u00%c%c", hex[c >> 4], hex[c & 0xF]);
+          out += b;
+        } else out.push_back((char)c);
+    }
+  }
+  out.push_back('"');
+}
+
+inline void blejsonBase64(const uint8_t* data, size_t n, std::string& out) {
+  static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  out.clear();
+  out.reserve((n + 2) / 3 * 4);
+  for (size_t i = 0; i < n; i += 3) {
+    unsigned v = (unsigned)data[i] << 16;
+    if (i + 1 < n) v |= (unsigned)data[i + 1] << 8;
+    if (i + 2 < n) v |= data[i + 2];
+    out.push_back(t[(v >> 18) & 63]);
+    out.push_back(t[(v >> 12) & 63]);
+    out.push_back(i + 1 < n ? t[(v >> 6) & 63] : '=');
+    out.push_back(i + 2 < n ? t[v & 63] : '=');
+  }
+}
+
+// Raw bytes per b64 page so the JSON page stays within maxTx. About 12 KB at the 16 KB TX cap.
+inline size_t blejsonPageRaw(size_t maxTx) {
+  const size_t overhead = 180;
+  if (maxTx <= overhead + 8) return 3;
+  return ((maxTx - overhead) / 4) * 3;
+}
+
+// One tunnel reply. Single small bodies use "b" (no off/more). Larger bodies are b64 pages with off/more.
+// Returns false if a page would exceed maxTx.
+inline bool blejsonTunnelReplies(std::vector<std::string>& pages, const char* rid, int st, const char* ct,
+                                 const uint8_t* body, size_t len, size_t maxTx) {
+  pages.clear();
+  if (!body && len) return false;
+  auto finish = [&](std::string& page, bool paged, size_t off, bool more, const std::string& payload, bool asB64) -> bool {
+    page.clear();
+    page.push_back('{');
+    if (rid && rid[0]) {
+      page += "\"rid\":";
+      blejsonAppendJsonString(page, rid, strlen(rid));
+      page.push_back(',');
+    }
+    char hdr[48];
+    snprintf(hdr, sizeof(hdr), "\"st\":%d,\"ct\":", st);
+    page += hdr;
+    blejsonAppendJsonString(page, ct ? ct : "", ct ? strlen(ct) : 0);
+    if (paged) {
+      snprintf(hdr, sizeof(hdr), ",\"off\":%u,\"more\":%s,", (unsigned)off, more ? "true" : "false");
+      page += hdr;
+      page += asB64 ? "\"b64\":" : "\"b\":";
+    } else {
+      page += ",\"b\":";
+    }
+    page += payload;
+    page.push_back('}');
+    return page.size() <= maxTx && page.size() > 0;
+  };
+  std::string payload, page;
+  // A JSON string is at least len+2 bytes, so a body this large cannot be one "b" value.
+  if (len + 96 <= maxTx) {
+    blejsonAppendJsonString(payload, body ? (const char*)body : "", len);
+    if (finish(page, false, 0, false, payload, false)) { pages.push_back(std::move(page)); return true; }
+  }
+  if (len == 0) return false;
+  size_t raw = blejsonPageRaw(maxTx);
+  if (raw == 0) return false;
+  for (size_t off = 0; off < len; off += raw) {
+    size_t n = std::min(raw, len - off);
+    bool more = off + n < len;
+    blejsonBase64(body + off, n, payload);
+    std::string quoted;
+    blejsonAppendJsonString(quoted, payload.data(), payload.size());
+    if (!finish(page, true, off, more, quoted, true)) return false;
+    pages.push_back(std::move(page));
+  }
+  return !pages.empty();
 }
