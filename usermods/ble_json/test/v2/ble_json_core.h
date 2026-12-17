@@ -132,6 +132,7 @@ struct BleJsonCore {
 
   // ================= main-task side =================
   void dropTx() { tx.clear(); txOff = 0; txSeq = 0; stateDirty = false; changeFlag = false; }
+  bool txIdle() const { return tx.empty(); }
 
   // main task, once per loop pass
   void consumeLinkReset() { if (linkReset.exchange(false)) dropTx(); }

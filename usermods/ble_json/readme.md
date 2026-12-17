@@ -137,6 +137,8 @@ Reply when the body fits in one message:
 {"rid":"10","st":200,"ct":"application/json","b":"{...file or html...}"}
 ```
 
+A body whose worst-case JSON escape would not fit in `maxtx` (anything over 2048 bytes, including `presets.json`) is sent only as base64 pages. The file is read a few dozen bytes at a time into one fixed 16 KB TX slot. Pages are not queued ahead, so a transfer cannot allocate the whole reply. If the largest free heap block cannot hold the next RX reassembly, the reply is `{"error":3}` instead of aborting. A second request while one page-stream is in progress waits in the single RX slot; a third gets error 2.
+
 When `b` would make the message larger than `maxtx` (16384), the body is split into base64 pages of about 12 KB.
 Concatenate the decoded pages:
 

@@ -212,7 +212,7 @@ int main() {
   printf("== disconnect mid-reply, reconnect\n");
   s.send(Sim::frame("{\"rq\":\"si\",\"rid\":\"si2\"}", 512)); s.run(15);
   s.disconnect(); s.run(400);
-  CHECK(s.core.tx.empty() && !s.core.rxReadyValid && !s.core.rxActive, "TX/RX state cleared after disconnect");
+  CHECK(s.core.txIdle() && !s.core.rxReadyValid && !s.core.rxActive, "TX/RX state cleared after disconnect");
   s.connect(); s.subscribe(); s.run(400);
   s.inbox.erase(std::remove_if(s.inbox.begin(), s.inbox.end(), [](const std::string& m) { return m.find("\"state\"") != std::string::npos && m.find("\"rid\"") == std::string::npos; }), s.inbox.end());
   CHECK(s.inbox.empty(), "nothing stale delivered on the new connection (stray: %s)", drainDescribe(s).c_str());

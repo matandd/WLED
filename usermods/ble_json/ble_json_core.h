@@ -14,6 +14,25 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifdef ARDUINO_ARCH_ESP32
+#include "esp_heap_caps.h"
+#endif
+
+// False when a buffer of n bytes would not fit in the largest free block (device) or the test hook rejects it.
+// Checked before any RX growth so a failed allocation cannot abort().
+inline bool (*&blejsonAllocHook())(size_t) {
+  static bool (*fn)(size_t) = nullptr;
+  return fn;
+}
+inline bool blejsonCanAlloc(size_t n) {
+  if (n == 0) return true;
+  if (blejsonAllocHook()) return blejsonAllocHook()(n);
+#ifdef ARDUINO_ARCH_ESP32
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < n) return false;
+  if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < n + 8192) return false;
+#endif
+  return true;
+}
 
 #ifndef BLEJSON_MAX_RX
 #define BLEJSON_MAX_RX 8192
@@ -79,10 +98,15 @@ struct BleJsonCore {
   std::atomic<bool> changeFlag{false};  // state changed (any task)
 
   // ---- TX / push: main task only ----
-  std::string tx;                     // framed message currently being sent
-  std::vector<std::string> txPend;    // further complete JSON messages, sent after tx (paged replies)
+  // One framed message. Fixed so a paged reply cannot allocate (and abort) per page.
+  uint8_t txMem[BLEJSON_MAX_TX + 2] = {};
+  size_t txLen = 0;
   size_t txOff = 0;
   uint8_t txSeq = 0;
+  // When the message in txMem finishes, pullMore may commit the next page. One stream at a time.
+  bool (*pullMore)(void* ctx) = nullptr;
+  void (*onDrop)(void* ctx) = nullptr;
+  void* pullCtx = nullptr;
   bool stateDirty = false;
   uint32_t dirtySince = 0, lastChange = 0, lastTxActivity = 0;
   uint32_t notifyOk = 0, notifyFail = 0;
@@ -104,6 +128,9 @@ struct BleJsonCore {
       rxExpected = d[1] | (d[2] << 8);
       if (rxExpected == 0 || rxExpected > BLEJSON_MAX_RX) { failRx(BJE_OVERSIZE); if (h & BLEJSON_F_END) rxDiscard = false; BJ_GIVE(*this); return; }
       if ((h & BLEJSON_SEQ_MSK) != 0) { failRx(BJE_SEQ); BJ_GIVE(*this); return; }
+      if (rxBuf.capacity() < rxExpected && !blejsonCanAlloc(rxExpected + 32)) {
+        failRx(BJE_NOBUF); if (h & BLEJSON_F_END) rxDiscard = false; BJ_GIVE(*this); return;
+      }
       rxBuf.reserve(rxExpected);
       rxActive = true; rxSeq = 0;
       d += 3; n -= 3;
@@ -114,6 +141,9 @@ struct BleJsonCore {
       d += 1; n -= 1;
     }
     if (rxBuf.size() + n > rxExpected) { failRx(BJE_LENGTH); if (h & BLEJSON_F_END) rxDiscard = false; BJ_GIVE(*this); return; }
+    if (rxBuf.size() + n > rxBuf.capacity() && !blejsonCanAlloc(rxBuf.size() + n + 32)) {
+      failRx(BJE_NOBUF); if (h & BLEJSON_F_END) rxDiscard = false; BJ_GIVE(*this); return;
+    }
     rxBuf.append(reinterpret_cast<const char*>(d), n);
     if (h & BLEJSON_F_END) {
       if (rxBuf.size() != rxExpected) { failRx(BJE_LENGTH); rxDiscard = false; }
@@ -134,7 +164,12 @@ struct BleJsonCore {
 
   // ================= main-task side =================
   // changeFlag is deliberately kept: onSubscribe may have raised it after the connect that raised linkReset
-  void dropTx() { tx.clear(); txOff = 0; txSeq = 0; txPend.clear(); stateDirty = false; }
+  void cancelStream() {
+    auto drop = onDrop; void* ctx = pullCtx;
+    pullMore = nullptr; onDrop = nullptr; pullCtx = nullptr;
+    if (drop) drop(ctx);
+  }
+  void dropTx() { txLen = 0; txOff = 0; txSeq = 0; stateDirty = false; cancelStream(); }
 
   // main task, once per loop pass
   void consumeLinkReset() { if (linkReset.exchange(false)) dropTx(); }
@@ -151,68 +186,70 @@ struct BleJsonCore {
     stateDirty = true; lastChange = now;
   }
 
-  // frame `body` into tx (2-byte LE length prefix); returns false if too big
+  bool txActive() const { return txLen > 0; }
+  bool txIdle() const { return txLen == 0 && pullMore == nullptr; }
+  char* txBody() { return reinterpret_cast<char*>(txMem + 2); }
+
+  // Copy one JSON message into the fixed slot. Fails if a message is already queued or it does not fit.
   bool queueTx(const char* body, size_t len) {
-    if (len == 0 || len > BLEJSON_MAX_TX) return false;
-    tx.clear();
-    tx.reserve(len + 2);
-    tx.push_back(char(len & 0xFF)); tx.push_back(char(len >> 8));
-    tx.append(body, len);
+    if (!body || len == 0 || len > BLEJSON_MAX_TX || txLen != 0) return false;
+    txMem[0] = (uint8_t)(len & 0xFF);
+    txMem[1] = (uint8_t)((len >> 8) & 0xFF);
+    memcpy(txMem + 2, body, len);
+    txLen = len + 2;
     txOff = 0; txSeq = 0;
     return true;
   }
 
-  // Queue a message to send after the one in flight. Used for paged replies.
-  bool queueTxLater(const char* body, size_t len) {
-    if (len == 0 || len > BLEJSON_MAX_TX) return false;
-    if (tx.empty() && txPend.empty()) return queueTx(body, len);
-    txPend.emplace_back(body, len);
+  // JSON was written at txBody(); commit that many bytes. No allocation.
+  bool commitTx(size_t len) {
+    if (len == 0 || len > BLEJSON_MAX_TX || txLen != 0) return false;
+    txMem[0] = (uint8_t)(len & 0xFF);
+    txMem[1] = (uint8_t)((len >> 8) & 0xFF);
+    txLen = len + 2;
+    txOff = 0; txSeq = 0;
     return true;
   }
 
   void queueError(uint8_t code, const char* rid) {
-    txPend.clear();
+    cancelStream();
+    txLen = 0; txOff = 0;
     char b[96];
     int n = rid && *rid ? snprintf(b, sizeof(b), "{\"error\":%u,\"rid\":\"%.32s\"}", code, rid)
                         : snprintf(b, sizeof(b), "{\"error\":%u}", code);
-    queueTx(b, n);
+    if (n > 0) queueTx(b, (size_t)n);
   }
 
   // push up to BLEJSON_CHUNKS_PER_LOOP chunks of tx. notify(const uint8_t*, size_t, uint16_t conn) -> bool,
   // msysFree() -> int. Each chunk = header byte + payload (START chunk: 2-byte length is at tx[0..1]).
   template <class Notify, class MsysFree>
   void pump(uint32_t now, Notify&& notify, MsysFree&& msysFree) {
-    if (tx.empty()) {
-      if (txPend.empty()) return;
-      std::string next;
-      next.swap(txPend.front());
-      txPend.erase(txPend.begin());
-      if (!queueTx(next.data(), next.size())) { txPend.clear(); return; }
+    if (txLen == 0) {
+      bool (*more)(void*) = pullMore;
+      if (!more || !more(pullCtx)) { pullMore = nullptr; return; }
     }
     uint16_t c = conn.load();
-    if (c == BLEJSON_NO_CONN || !subscribed) { tx.clear(); txOff = 0; txPend.clear(); return; }
+    if (c == BLEJSON_NO_CONN || !subscribed) { dropTx(); return; }
     size_t room = (size_t)mtu.load() - 3 - 1;    // ATT notify payload minus our header byte
     if (room > BLEJSON_NOTIFY_MAX - 1) room = BLEJSON_NOTIFY_MAX - 1;
     uint8_t chunk[BLEJSON_NOTIFY_MAX];
-    for (int i = 0; i < BLEJSON_CHUNKS_PER_LOOP && txOff < tx.size(); i++) {
+    for (int i = 0; i < BLEJSON_CHUNKS_PER_LOOP && txOff < txLen; i++) {
       int fr = msysFree();
       if (fr < msysMinFree) msysMinFree = fr;
       if (fr < BLEJSON_MSYS_RESERVE) return;      // wait for the controller to drain
-      size_t n = std::min(room, tx.size() - txOff);
-      uint8_t h = (txOff == 0 ? BLEJSON_F_START : 0) | (txOff + n == tx.size() ? BLEJSON_F_END : 0) | (txSeq & BLEJSON_SEQ_MSK);
+      size_t n = std::min(room, txLen - txOff);
+      uint8_t h = (txOff == 0 ? BLEJSON_F_START : 0) | (txOff + n == txLen ? BLEJSON_F_END : 0) | (txSeq & BLEJSON_SEQ_MSK);
       chunk[0] = h;
-      memcpy(chunk + 1, tx.data() + txOff, n);
+      memcpy(chunk + 1, txMem + txOff, n);
       if (!notify(chunk, n + 1, c)) { notifyFail++; return; }   // out of buffers: retry the same chunk next pass
       notifyOk++;
       lastTxActivity = now;
       txOff += n; txSeq++;
-      if (txOff >= tx.size()) {
-        tx.clear(); txOff = 0;
-        if (txPend.empty()) break;
-        std::string next;
-        next.swap(txPend.front());
-        txPend.erase(txPend.begin());
-        if (!queueTx(next.data(), next.size())) { txPend.clear(); break; }
+      if (txOff >= txLen) {
+        txLen = 0; txOff = 0;
+        bool (*more)(void*) = pullMore;
+        void* ctx = pullCtx;
+        if (!more || !more(ctx)) { pullMore = nullptr; break; }
       }
     }
   }
@@ -226,7 +263,7 @@ struct BleJsonCore {
 
     // 1. send whatever is in flight first (keeps responses in order)
     pump(now, notify, msysFree);
-    if (!tx.empty()) return;
+    if (txLen != 0 || pullMore) return;
 
     // 2. errors and timeouts from the host task; take a complete request
     uint8_t err = 0;
@@ -567,57 +604,187 @@ inline void blejsonBase64(const uint8_t* data, size_t n, std::string& out) {
 
 // Raw bytes per b64 page so the JSON page stays within maxTx. About 12 KB at the 16 KB TX cap.
 inline size_t blejsonPageRaw(size_t maxTx) {
-  const size_t overhead = 180;
+  const size_t overhead = 192;
   if (maxTx <= overhead + 8) return 3;
   return ((maxTx - overhead) / 4) * 3;
 }
 
-// One tunnel reply. Single small bodies use "b" (no off/more). Larger bodies are b64 pages with off/more.
-// Returns false if a page would exceed maxTx.
+// A whole body may be one "b" string only when the worst-case escape still fits in one message.
+inline bool blejsonCanInline(size_t n, size_t maxTx = BLEJSON_MAX_TX) {
+  return n <= 2048 && (n * 6 + 160) <= maxTx;
+}
+
+using BleJsonReadFn = size_t (*)(void* ctx, size_t offset, uint8_t* dst, size_t n);
+
+inline void blejsonB64Triplet(const uint8_t* in, size_t n, char* out) {
+  static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  unsigned v = (unsigned)in[0] << 16;
+  if (n > 1) v |= (unsigned)in[1] << 8;
+  if (n > 2) v |= in[2];
+  out[0] = t[(v >> 18) & 63];
+  out[1] = t[(v >> 12) & 63];
+  out[2] = n > 1 ? t[(v >> 6) & 63] : '=';
+  out[3] = n > 2 ? t[v & 63] : '=';
+}
+
+// One b64 tunnel page written straight into dst. Advances *off by the bytes consumed.
+// Returns the JSON length, or 0 if dst cannot hold the page. Reads at most 48 bytes at a time.
+inline size_t blejsonWriteB64Page(char* dst, size_t cap, const char* rid, int st, const char* ct,
+                                  size_t* off, size_t total, BleJsonReadFn read, void* ctx) {
+  if (!dst || !off || !read || cap < 64 || *off > total) return 0;
+  size_t pos = 0;
+  dst[pos++] = '{';
+  if (rid && rid[0]) {
+    int hn = snprintf(dst + pos, cap - pos, "\"rid\":");
+    if (hn < 0 || (size_t)hn >= cap - pos) return 0;
+    pos += (size_t)hn;
+    // escape rid (it is short and already restricted, but quotes must not break JSON)
+    if (pos + 2 >= cap) return 0;
+    dst[pos++] = '"';
+    for (const char* p = rid; *p && pos + 2 < cap; p++) {
+      if (*p == '"' || *p == '\\') dst[pos++] = '\\';
+      dst[pos++] = *p;
+    }
+    dst[pos++] = '"';
+    if (pos + 1 >= cap) return 0;
+    dst[pos++] = ',';
+  }
+  int hn = snprintf(dst + pos, cap - pos, "\"st\":%d,\"ct\":", st);
+  if (hn < 0 || (size_t)hn >= cap - pos) return 0;
+  pos += (size_t)hn;
+  const char* cstr = ct ? ct : "";
+  if (pos + strlen(cstr) + 2 >= cap) return 0;
+  dst[pos++] = '"';
+  memcpy(dst + pos, cstr, strlen(cstr));
+  pos += strlen(cstr);
+  dst[pos++] = '"';
+  size_t rawBudget = blejsonPageRaw(cap);
+  size_t remain = total - *off;
+  size_t want = remain < rawBudget ? remain : rawBudget;
+  bool more = *off + want < total;
+  hn = snprintf(dst + pos, cap - pos, ",\"off\":%u,\"more\":%s,\"b64\":\"",
+                (unsigned)*off, more ? "true" : "false");
+  if (hn < 0 || (size_t)hn >= cap - pos) return 0;
+  pos += (size_t)hn;
+  size_t got = 0;
+  while (got < want) {
+    uint8_t buf[48];
+    size_t ask = want - got;
+    if (ask > sizeof(buf)) ask = sizeof(buf);
+    // base64 groups of 3; only the tail may be short
+    if (got + ask < want) ask -= ask % 3;
+    if (ask == 0) ask = want - got;
+    size_t n = read(ctx, *off + got, buf, ask);
+    if (n == 0) break;
+    size_t i = 0;
+    while (i < n) {
+      size_t k = n - i;
+      if (k > 3) k = 3;
+      if (pos + 4 >= cap) return 0;
+      blejsonB64Triplet(buf + i, k, dst + pos);
+      pos += 4;
+      i += k;
+    }
+    got += n;
+  }
+  if (want > 0 && got == 0) return 0;
+  if (pos + 2 > cap) return 0;
+  dst[pos++] = '"';
+  dst[pos++] = '}';
+  *off += got;
+  return pos;
+}
+
+// One small "b" reply. Returns 0 if the escaped body would not fit (caller should page instead).
+inline size_t blejsonWriteTextReply(char* dst, size_t cap, const char* rid, int st, const char* ct,
+                                    const uint8_t* body, size_t len) {
+  if (!dst || !blejsonCanInline(len, cap)) return 0;
+  size_t pos = 0;
+  dst[pos++] = '{';
+  if (rid && rid[0]) {
+    int hn = snprintf(dst + pos, cap - pos, "\"rid\":");
+    if (hn < 0 || (size_t)hn >= cap - pos) return 0;
+    pos += (size_t)hn;
+    dst[pos++] = '"';
+    for (const char* p = rid; *p && pos + 2 < cap; ++p) {
+      if (*p == '"' || *p == '\\') dst[pos++] = '\\';
+      dst[pos++] = *p;
+    }
+    dst[pos++] = '"';
+    dst[pos++] = ',';
+  }
+  int hn = snprintf(dst + pos, cap - pos, "\"st\":%d,\"ct\":\"%s\",\"b\":", st, ct ? ct : "");
+  if (hn < 0 || (size_t)hn >= cap - pos) return 0;
+  pos += (size_t)hn;
+  if (pos >= cap) return 0;
+  dst[pos++] = '"';
+  static const char* hex = "0123456789abcdef";
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = body ? body[i] : 0;
+    const char* esc = nullptr;
+    char u[8];
+    switch (c) {
+      case '"': esc = "\\\""; break;
+      case '\\': esc = "\\\\"; break;
+      case '\b': esc = "\\b"; break;
+      case '\f': esc = "\\f"; break;
+      case '\n': esc = "\\n"; break;
+      case '\r': esc = "\\r"; break;
+      case '\t': esc = "\\t"; break;
+      default:
+        if (c < 0x20) { snprintf(u, sizeof(u), "\\u00%02x", c); esc = u; }
+        break;
+    }
+    if (esc) {
+      size_t el = strlen(esc);
+      if (pos + el + 2 > cap) return 0;
+      memcpy(dst + pos, esc, el);
+      pos += el;
+    } else {
+      if (pos + 2 > cap) return 0;
+      dst[pos++] = (char)c;
+    }
+    (void)hex;
+  }
+  if (pos + 2 > cap) return 0;
+  dst[pos++] = '"';
+  dst[pos++] = '}';
+  return pos;
+}
+
+struct BleJsonMem {
+  const uint8_t* p;
+  size_t n;
+};
+inline size_t blejsonMemRead(void* ctx, size_t off, uint8_t* dst, size_t n) {
+  BleJsonMem* m = static_cast<BleJsonMem*>(ctx);
+  if (!m->p || off >= m->n) return 0;
+  if (off + n > m->n) n = m->n - off;
+  memcpy(dst, m->p + off, n);
+  return n;
+}
+
+// Host helper: same wire shape as before, but each page is formatted into one fixed buffer.
+// Firmware does not use this; it writes each page straight into the TX slot.
 inline bool blejsonTunnelReplies(std::vector<std::string>& pages, const char* rid, int st, const char* ct,
                                  const uint8_t* body, size_t len, size_t maxTx) {
   pages.clear();
-  if (!body && len) return false;
-  auto finish = [&](std::string& page, bool paged, size_t off, bool more, const std::string& payload, bool asB64) -> bool {
-    page.clear();
-    page.push_back('{');
-    if (rid && rid[0]) {
-      page += "\"rid\":";
-      blejsonAppendJsonString(page, rid, strlen(rid));
-      page.push_back(',');
-    }
-    char hdr[48];
-    snprintf(hdr, sizeof(hdr), "\"st\":%d,\"ct\":", st);
-    page += hdr;
-    blejsonAppendJsonString(page, ct ? ct : "", ct ? strlen(ct) : 0);
-    if (paged) {
-      snprintf(hdr, sizeof(hdr), ",\"off\":%u,\"more\":%s,", (unsigned)off, more ? "true" : "false");
-      page += hdr;
-      page += asB64 ? "\"b64\":" : "\"b\":";
-    } else {
-      page += ",\"b\":";
-    }
-    page += payload;
-    page.push_back('}');
-    return page.size() <= maxTx && page.size() > 0;
-  };
-  std::string payload, page;
-  // A JSON string is at least len+2 bytes, so a body this large cannot be one "b" value.
-  if (len + 96 <= maxTx) {
-    blejsonAppendJsonString(payload, body ? (const char*)body : "", len);
-    if (finish(page, false, 0, false, payload, false)) { pages.push_back(std::move(page)); return true; }
+  if (maxTx < 64 || maxTx > 65536) return false;
+  std::vector<char> page(maxTx);
+  if (blejsonCanInline(len, maxTx)) {
+    size_t n = blejsonWriteTextReply(page.data(), maxTx, rid, st, ct, body, len);
+    if (!n) return false;
+    pages.emplace_back(page.data(), n);
+    return true;
   }
+  BleJsonMem mem{body, len};
+  size_t off = 0;
   if (len == 0) return false;
-  size_t raw = blejsonPageRaw(maxTx);
-  if (raw == 0) return false;
-  for (size_t off = 0; off < len; off += raw) {
-    size_t n = std::min(raw, len - off);
-    bool more = off + n < len;
-    blejsonBase64(body + off, n, payload);
-    std::string quoted;
-    blejsonAppendJsonString(quoted, payload.data(), payload.size());
-    if (!finish(page, true, off, more, quoted, true)) return false;
-    pages.push_back(std::move(page));
+  while (off < len) {
+    size_t before = off;
+    size_t n = blejsonWriteB64Page(page.data(), maxTx, rid, st, ct, &off, len, blejsonMemRead, &mem);
+    if (!n || off == before) return false;
+    pages.emplace_back(page.data(), n);
   }
   return !pages.empty();
 }

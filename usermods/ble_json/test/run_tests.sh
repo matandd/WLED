@@ -29,4 +29,8 @@ echo "######## Wi-Fi idle policy (expected: PASSED) ########"
 $CXX -std=c++17 -O1 -Wall -I ../../../wled00 test_wifi.cpp -o /tmp/test_wifi
 /tmp/test_wifi
 echo
-echo "harness OK: bug reproduced on v2 logic, fixed on current logic, adv/boot policy, name validation, app transport and Wi-Fi idle policy passed"
+echo "######## streamed pages (expected: PASSED) ########"
+$CXX -std=c++17 -O1 -Wall -I .. test_stream.cpp -o /tmp/test_stream
+/tmp/test_stream
+echo
+echo "harness OK: bug reproduced on v2 logic, fixed on current logic, adv/boot, name, app transport, Wi-Fi idle and streaming passed"

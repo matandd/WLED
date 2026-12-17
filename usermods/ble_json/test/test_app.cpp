@@ -143,8 +143,16 @@ static void testQueueOrder() {
   core.conn = 1;
   core.subscribed = true;
   core.mtu = 200;
+  struct Hold { BleJsonCore* core; int left; };
+  Hold hold{&core, 1};
+  core.pullCtx = &hold;
+  core.pullMore = [](void* ctx) -> bool {
+    Hold* h = static_cast<Hold*>(ctx);
+    if (h->left <= 0) return false;
+    --h->left;
+    return h->core->queueTx("two", 3);
+  };
   CHECK(core.queueTx("one", 3), "first message queued");
-  CHECK(core.queueTxLater("two", 3), "second message queued behind it");
   std::string got;
   auto notify = [&](const uint8_t* d, size_t n, uint16_t) {
     uint8_t h = d[0];
@@ -153,12 +161,12 @@ static void testQueueOrder() {
     if (h & 0x40) got.push_back('|');
     return true;
   };
-  for (int i = 0; i < 8 && (!core.tx.empty() || !core.txPend.empty()); i++) core.pump(1000, notify, []() { return 20; });
+  for (int i = 0; i < 8 && !core.txIdle(); i++) core.pump(1000, notify, []() { return 20; });
   CHECK(got == "one|two|", "pages arrive in order, got '%s'", got.c_str());
   core.queueTx("keep", 4);
-  core.queueTxLater("drop", 4);
+  core.pullMore = [](void*) -> bool { return false; };
   core.dropTx();
-  CHECK(core.tx.empty() && core.txPend.empty(), "disconnect drops a paged reply");
+  CHECK(core.txIdle(), "disconnect drops a paged reply");
 }
 
 int main() {
